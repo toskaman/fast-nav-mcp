@@ -645,7 +645,7 @@ class TestFastNavSyncAndHooks(unittest.TestCase):
             p1.mkdir()
             (p1 / "SampleService.sln").write_text("", encoding="utf-8")
             (p1 / "CLAUDE.md").write_text(
-                "# Règles projet — café & 日本語\n- Garder les invariants.\n",
+                "# Règles projet: café & 日本語\n- Garder les invariants.\n",
                 encoding="utf-8",
             )
 
@@ -670,7 +670,7 @@ class TestFastNavSyncAndHooks(unittest.TestCase):
                 self.assertFalse(any(r.status == "error" for r in res))
 
             claude_txt = (p1 / "CLAUDE.md").read_text(encoding="utf-8")
-            self.assertIn("# Règles projet — café & 日本語", claude_txt)
+            self.assertIn("# Règles projet: café & 日本語", claude_txt)
             self.assertIn(sa.MARKER_START, claude_txt)
             self.assertTrue((p1 / ".cursor" / "rules" / "token-shield.mdc").is_file())
             self.assertTrue((p1 / ".agents" / "rules" / "token-shield.md").is_file())

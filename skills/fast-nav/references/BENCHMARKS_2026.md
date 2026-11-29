@@ -1,4 +1,4 @@
-# FastNav & Token Shield — Benchmarks & Design Rationale (Nov 2026)
+# FastNav & Token Shield : Benchmarks & Design Rationale (Nov 2026)
 
 - **RepoMap + Elided Signatures (90%–96% token reduction)**: `jcodemunch-mcp`, `ripwire`, `Codebase-Memory` (`arXiv:2603.27277`), and Aider RepoMap demonstrate that Tree-sitter symbol graphs ranked with Personalized PageRank inside a ~1,024-token budget replace blind full-file scans while preserving call-graph context.
 - **Compact MCP Surface vs Heavy LSP MCPs**: Xu 2026 (`arXiv:2608.13568`) shows heavy LSP MCP servers (e.g., Serena ~23.8k schema tokens) inflate total token cost (+6% to +118% on named localization) and miss ~75% of symbol renames inside comments, string literals, and markup (XAML/JSON). FastNavMCP caps schema overhead at **6 tools (<1,500 tokens, ~800 actual)** and pairs AST graphs with SQLite FTS5 `trigram` (`detail='none'`) lexical cross-checks.

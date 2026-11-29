@@ -1,4 +1,4 @@
-# FastNavMCP — Measured Benchmark Results
+# FastNavMCP: Measured Benchmark Results
 
 > Generated automatically by `benchmarks/run_benchmarks.py`. Zero synthetic or extrapolated numbers; all values were measured directly on this machine.
 
@@ -19,7 +19,7 @@
 
 | Metric | Min | p50 | Mean | p95 | Footprint (`o200k` / `cl100k` / bytes) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `initialize` (cold spawn + handshake) | 2.42 ms | **2.60 ms** | 2.64 ms | 2.94 ms | — |
+| `initialize` (cold spawn + handshake) | 2.42 ms | **2.60 ms** | 2.64 ms | 2.94 ms | - |
 | `tools/list` (6 tools, warm) | 0.05 ms | **0.06 ms** | 0.06 ms | 0.08 ms | array: **584** / 548 tok (2333 B)<br>JSON-RPC: **600** / 563 tok (2377 B) |
 
 ## 2. Multi-Repo Indexing & `repo_map` (Cold vs Warm vs SQLite WAL)
@@ -74,8 +74,8 @@
 | Repo | `git_focus` p50 / p95 | Baseline `git` p50 / p95 | `git_focus` (`o200k`) | Baseline (`o200k`) | Token Savings | Unstaged Diff? |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `FastNavMCP` | **48.75 ms (p95: 49.91 ms)** | 66.07 ms (p95: 68.02 ms) | 491 | 65213 | **-99.2%** | yes |
-| `GeminiNeonBridge` | n/a (not_a_git_repo) | — | — | — | — | — |
-| `Insecam` | n/a (not_a_git_repo) | — | — | — | — | — |
+| `GeminiNeonBridge` | n/a (not_a_git_repo) | - | - | - | - | - |
+| `Insecam` | n/a (not_a_git_repo) | - | - | - | - | - |
 | `DiscordPlus` | **51.00 ms (p95: 52.77 ms)** | 65.02 ms (p95: 68.82 ms) | 471 | 1473 | **-68.0%** | yes |
 
 ## 7. Cross-Agent Token Shield Layers

@@ -1897,7 +1897,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     shield = report["token_shield_layers"]
 
     lines: list[str] = []
-    lines.append("# FastNavMCP — Measured Benchmark Results")
+    lines.append("# FastNavMCP: Measured Benchmark Results")
     lines.append("")
     lines.append(
         "> Generated automatically by `benchmarks/run_benchmarks.py`. "
@@ -1932,7 +1932,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     tl = boot["tools_list_warm_ms"]
     lines.append(
         f"| `initialize` (cold spawn + handshake) | {ib['min_ms']:.2f} ms | **{ib['p50_ms']:.2f} ms** | "
-        f"{ib['mean_ms']:.2f} ms | {ib['p95_ms']:.2f} ms | — |"
+        f"{ib['mean_ms']:.2f} ms | {ib['p95_ms']:.2f} ms | - |"
     )
     lines.append(
         f"| `tools/list` ({boot['tool_count']} tools, warm) | {tl['min_ms']:.2f} ms | **{tl['p50_ms']:.2f} ms** | "
@@ -1952,7 +1952,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for name, data in repos.items():
         if not data.get("available"):
-            lines.append(f"| `{name}` | — | — | unavailable (`{data.get('reason')}`) | — | — | — | — | — |")
+            lines.append(f"| `{name}` | - | - | unavailable (`{data.get('reason')}`) | - | - | - | - | - |")
             continue
         rm = data["repo_map"]
         db_kb = rm["db_footprint_warm"]["total_kb"] or rm["db_footprint_cold"]["total_kb"]
@@ -2078,7 +2078,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             continue
         sr = data["symbol_refs"]
         if not sr.get("available"):
-            lines.append(f"| `{name}` | n/a ({sr.get('reason')}) | — | — | — | — | — | — |")
+            lines.append(f"| `{name}` | n/a ({sr.get('reason')}) | - | - | - | - | - | - |")
             continue
         extra = f"+{sr['extra_recall_over_pure_ast_pct']:.1f}%" if sr["extra_recall_over_pure_ast_pct"] is not None else "n/a"
         lines.append(
@@ -2100,7 +2100,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             continue
         gf = data["git_focus"]
         if not gf.get("available"):
-            lines.append(f"| `{name}` | n/a ({gf.get('reason')}) | — | — | — | — | — |")
+            lines.append(f"| `{name}` | n/a ({gf.get('reason')}) | - | - | - | - | - |")
             continue
         lines.append(
             f"| `{name}` | **{_fmt_ms(gf['git_focus']['latency'])}** | "
