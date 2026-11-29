@@ -50,6 +50,44 @@ Measured directly with [`benchmarks/run_benchmarks.py`](benchmarks/run_benchmark
 | **MCP tool schema overhead** (`tools/list`) | Bloated multi-dozen-tool schemas | **`584 tok`** total (6 tools + `ToolAnnotations`, `0.06 ms`) | **Minimal fixed context tax** |
 | **CLI logs & prompt KV-cache** (`Token Shield` + `rtk`) | Verbose `git`/`ls` dumps + cache-busting timestamps | **-34.6% to -91.4%** CLI tok + **`387-tok`** static prefix | **Cache-safe** (`SHA-256` identical) · **Fail-open** (`rc=128` preserved) |
 
+#### Token Usage: Without vs With FastNavMCP (Red = Baseline, Green = FastNavMCP)
+
+```mermaid
+---
+config:
+  themeVariables:
+    xyChart:
+      plotColorPalette: "#ef4444, #22c55e"
+---
+xychart-beta
+    title "Token Cost Comparison in Thousands (o200k_base, Lower is Better)"
+    x-axis ["locate Insecam", "git_focus FastNav", "locate Gemini", "locate Discord", "slice Insecam", "slice FastNav"]
+    y-axis "Tokens (k)" 0 --> 95
+    bar [87.44, 65.21, 46.09, 27.24, 13.27, 11.08]
+    bar [0.91, 0.49, 0.31, 0.48, 0.45, 0.27]
+```
+
+> **Exact Token Deltas (`Without -> With`):** `locate Insecam`: `87,442 -> 911` (**-99.0%**) · `git_focus FastNavMCP`: `65,213 -> 491` (**-99.2%**) · `locate GeminiNeonBridge`: `46,091 -> 305` (**-99.3%**) · `locate DiscordPlus`: `27,241 -> 484` (**-98.2%**) · `read_slice Insecam`: `13,268 -> 445` (**-96.7%**) · `read_slice FastNavMCP`: `11,079 -> 265` (**-97.6%**).
+
+#### Median Latency (p50): Baseline CLI vs FastNavMCP (Red = `rg`/`git`/`fd`, Green = FastNavMCP)
+
+```mermaid
+---
+config:
+  themeVariables:
+    xyChart:
+      plotColorPalette: "#ef4444, #22c55e"
+---
+xychart-beta
+    title "Median Latency p50 in Milliseconds (Lower is Better)"
+    x-axis ["locate Insecam", "git_focus FastNav", "locate Discord", "locate Gemini", "files FastNav", "files Gemini"]
+    y-axis "Latency p50 (ms)" 0 --> 100
+    bar [91.02, 66.07, 22.38, 18.03, 14.97, 13.82]
+    bar [3.94, 48.75, 2.29, 0.81, 0.20, 0.17]
+```
+
+> **Exact Speedups (`Baseline -> FastNavMCP`):** `locate Insecam`: `91.02 -> 3.94 ms` (**23.1x faster**) · `git_focus FastNavMCP`: `66.07 -> 48.75 ms` (**1.36x faster than raw `git`**) · `locate DiscordPlus`: `22.38 -> 2.29 ms` (**9.8x faster**) · `locate GeminiNeonBridge`: `18.03 -> 0.81 ms` (**22.3x faster**) · `locate(files) FastNavMCP`: `14.97 -> 0.20 ms` (**74.9x faster than `fd`**) · `locate(files) GeminiNeonBridge`: `13.82 -> 0.17 ms` (**81.3x faster than `fd`**).
+
 ---
 
 ## Benchmarks at a Glance
