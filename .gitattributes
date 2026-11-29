@@ -1,0 +1,28 @@
+* text=auto
+
+# Enforce LF for cross-platform source, scripts, configs, and docs
+*.rs text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.mdc text eol=lf
+*.json text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE text eol=lf
+
+# Windows PowerShell scripts
+*.ps1 text eol=crlf
+
+# Binary assets
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.db binary
+*.png binary
+*.jpg binary
+*.ico binary
