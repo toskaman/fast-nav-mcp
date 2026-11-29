@@ -2,7 +2,9 @@
 
 # FastNavMCP
 
-**Ultra-fast, cross-platform local MCP server + Cross-Agent Token Shield for surgical, token-minimal code navigation.**
+**Stop your AI coding agent from reading 10,000 lines just to edit one function.**
+
+An ultra-fast, local Rust MCP server + Cross-Agent Token Shield for surgical, token-minimal code navigation across **10 AI coding clients**.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/toskaman/fast-nav-mcp/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/toskaman/fast-nav-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
@@ -14,13 +16,45 @@
 
 *Tree-sitter AST (Rust / C# / XAML / TS / Python) · WalkParallel · Contentless-Delete FTS5 Trigram · Session SQLite Cache · PageRank RepoMap · Parallel `git_focus` · MCP ToolAnnotations · Fail-Open RTK Shield*
 
+[Without vs With](#without-vs-with-fastnavmcp) · [Benchmarks](#benchmarks-at-a-glance) · [Architecture](#3-layer-architecture) · [Install in 1 Command](#one-command-installation) · [10 Supported Clients](#cross-agent-sync-10-ai-clients) · [MCP Tools](#mcp-tool-reference-6-tools-584-tokens)
+
 </div>
+
+---
+
+## What FastNavMCP Does (in 15 Seconds)
+
+AI coding agents waste most of their context window — and your latency & API bill — on brute-force `grep` loops, full-file reads, noisy `git` / test logs, and dynamic rule preambles that bust prompt KV-caches.
+
+**FastNavMCP** fixes all of that with a single native Rust binary + zero-dependency Python 3.11+ syncer:
+- **Map before reading (`repo_map`)** — Ranks key symbols with Tree-sitter AST + PageRank inside a tight `~1,024`-token budget instead of scanning whole repositories.
+- **Pinpoint in < 1–4 ms (`locate`)** — Searches AST symbols, SQLite FTS5 trigrams, file paths, or parallel regex in one compact TSV call.
+- **Slice exact code (`read_slice`)** — Batch-reads only the target function/class or line range (auto-reads full files only when `<= 120` lines).
+- **Zero refactor blind spots (`symbol_refs`)** — Pairs Tree-sitter AST with FTS5 trigrams so comments, string literals, docs, and XAML bindings are never missed.
+- **Compress Git & CLI noise safely (`git_focus` + `Token Shield`)** — Runs parallel git context faster than sequential `git`, injects a 100% static KV-cache-safe rule prefix, and wraps read-only CLI checks with fail-open `rtk` hooks (errors and exit codes always pass through verbatim).
+
+---
+
+## Without vs With FastNavMCP
+
+Measured directly with [`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py) (`tiktoken` `o200k_base`) across 4 real codebases (`18`–`748` files) — zero estimates or extrapolations.
+
+| Everyday Agent Task | ❌ Without FastNavMCP | ✅ With FastNavMCP | Measured Impact |
+| --- | --- | --- | --- |
+| **Find a symbol in 748 files** (`Insecam`) | `87,442 tok` (`grep-top-3`, `91.02 ms`)<br>`2,829,455 tok` (`read-all`) | **`911 tok`** (`locate(auto)`, `3.94 ms`) | **-99.0%** vs grep · **-100.0%** vs read-all · **23x faster** |
+| **Read a function in a 1,446-line file** (`src/indexer.rs`) | `11,079 tok` (full-file read) | **`265 tok`** (`read_slice(symbol)`, `0.28 ms`) | **-97.6% fewer tokens** (`-93.7%` to `-97.6%` across repos) |
+| **Discover files in a repo** (`locate(files)`) | `13.50–14.97 ms` (`fd`)<br>`163.37–1,035.72 ms` (PowerShell) | **`0.17–0.69 ms`** p50 | **~20x–81x faster than `fd`** |
+| **Get Git status + diff + recent log** (`git_focus`) | `65,213 tok` · `66.07 ms` (raw `git` on `FastNavMCP`) | **`491 tok`** · **`48.75 ms`** | **-99.2% tokens** · **faster than raw `git`** |
+| **Find all refs before renaming** (`symbol_refs`) | Pure AST misses comments, strings & XAML | **+13.3% to +450.0%** extra refs in `0.68–2.39 ms` | Catches XAML/doc/string hits (`+27` on `FastNavMCP`, `+2` XAML on `Insecam`) |
+| **Re-orient on a warm codebase** (`repo_map`) | Cold re-scan (`83.82–1,078.67 ms`) | **`1.77–27.85 ms`** warm (`1,902 files/s` cold) | **Up to 47.4x faster** via `SessionCache` + SQLite WAL |
+| **MCP tool schema overhead** (`tools/list`) | Bloated multi-dozen-tool schemas | **`584 tok`** total (6 tools + `ToolAnnotations`, `0.06 ms`) | **Minimal fixed context tax** |
+| **CLI logs & prompt KV-cache** (`Token Shield` + `rtk`) | Verbose `git`/`ls` dumps + cache-busting timestamps | **-34.6% to -91.4%** CLI tok + **`387-tok`** static prefix | **Cache-safe** (`SHA-256` identical) · **Fail-open** (`rc=128` preserved) |
 
 ---
 
 ## Benchmarks at a Glance
 
-Every number below is **measured directly** with [`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py) using exact `tiktoken` (`o200k_base` / `cl100k_base`) tokenization across four real codebases (`FastNavMCP`, `GeminiNeonBridge`, `Insecam`, `DiscordPlus`) — zero synthetic estimates or extrapolations.
+Full 7-dimension breakdown (`o200k_base` / `cl100k_base`, `warmup=3`, `warm=15`, `cold=10`) across `FastNavMCP`, `GeminiNeonBridge`, `Insecam`, and `DiscordPlus`.
 
 > **Benchmark Environment** (`2026-11-29T03:33:14Z`): `Windows 10` (`win32`) · `AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD (16 logical cores)` · Python `3.14.4` · `fast-nav-mcp` `0.1.0` · `tiktoken` · `warmup=3`, `warm runs=15`, `cold runs=10` · CLI baselines present: `rg`, `fd`, `rtk`, `git`.
 
