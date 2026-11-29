@@ -2,20 +2,22 @@
 .SYNOPSIS
     One-command Windows installer for FastNavMCP + Cross-Agent Token Shield.
 .DESCRIPTION
-    Builds fast-nav-mcp.exe in release mode, optionally installs companion CLI tools
-    (ripgrep, fd, ast-grep, rtk), synchronizes MCP configs/rules/skills/hooks across
-    installed AI coding agents, and verifies the deployment.
+    Builds fast-nav-mcp.exe in release mode, installs it to $HOME\.local\bin\fast-nav-mcp.exe
+    (with .old rotation if locked), adds $HOME\.local\bin to User PATH (unless -NoPath),
+    optionally installs companion CLI tools (ripgrep, fd, ast-grep, rtk), synchronizes
+    MCP configs/rules/skills/hooks across installed AI coding agents, and verifies the deployment.
 .EXAMPLE
     .\install.ps1
 .EXAMPLE
     .\install.ps1 -InstallCliTools -OnlyInstalled
 .EXAMPLE
-    .\install.ps1 -ScanRoots "D:\Projects","E:\Workspace"
+    .\install.ps1 -NoPath -ScanRoots "D:\Projects","E:\Workspace"
 #>
 [CmdletBinding()]
 param(
     [switch]$InstallCliTools,
     [switch]$OnlyInstalled,
+    [switch]$NoPath,
     [string[]]$ScanRoots = @()
 )
 
@@ -23,7 +25,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = $PSScriptRoot
-$BinaryPath = Join-Path $RepoRoot "target\release\fast-nav-mcp.exe"
+$BuiltBinaryPath = Join-Path $RepoRoot "target\release\fast-nav-mcp.exe"
+$InstallDir = Join-Path $HOME ".local\bin"
+$InstalledBinaryPath = Join-Path $InstallDir "fast-nav-mcp.exe"
 $SyncScript = Join-Path $RepoRoot "scripts\sync_agents.py"
 
 function Write-Step([string]$Msg) {
@@ -100,6 +104,74 @@ function Remove-32BitMinGWFromPath {
     }
 }
 
+function Install-BinaryWithRotation([string]$SourceExe, [string]$DestDir, [string]$DestExe) {
+    if (-not (Test-Path $DestDir)) {
+        New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
+    }
+
+    $oldExe = "$DestExe.old"
+    if (Test-Path $oldExe) {
+        Remove-Item -Path $oldExe -Force -ErrorAction SilentlyContinue
+    }
+
+    if (Test-Path $DestExe) {
+        try {
+            Move-Item -Path $DestExe -Destination $oldExe -Force -ErrorAction Stop
+        } catch {
+            $fallbackOld = "$DestExe.old.$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+            try {
+                Move-Item -Path $DestExe -Destination $fallbackOld -Force -ErrorAction Stop
+                Write-WarnMsg "Rotated locked binary to $fallbackOld"
+            } catch {
+                Write-WarnMsg "Could not rotate existing $DestExe before copy: $($_.Exception.Message)"
+            }
+        }
+    }
+
+    Copy-Item -Path $SourceExe -Destination $DestExe -Force
+
+    if (Test-Path $oldExe) {
+        Remove-Item -Path $oldExe -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Ensure-UserPathContains([string]$DirPath) {
+    $normTarget = $DirPath.Trim().TrimEnd("\")
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $userSegments = @()
+    if (-not [string]::IsNullOrWhiteSpace($userPath)) {
+        $userSegments = @($userPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+
+    $inUserPath = $false
+    foreach ($seg in $userSegments) {
+        if ($seg.Trim().TrimEnd("\") -ieq $normTarget) {
+            $inUserPath = $true
+            break
+        }
+    }
+
+    if (-not $inUserPath) {
+        $newUserPath = ($userSegments + @($DirPath)) -join ";"
+        [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+        Write-Ok "Added $DirPath to User PATH."
+    } else {
+        Write-Ok "$DirPath is already present in User PATH."
+    }
+
+    $procSegments = @($env:PATH -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $inProcPath = $false
+    foreach ($seg in $procSegments) {
+        if ($seg.Trim().TrimEnd("\") -ieq $normTarget) {
+            $inProcPath = $true
+            break
+        }
+    }
+    if (-not $inProcPath) {
+        $env:PATH = "$DirPath;$env:PATH"
+    }
+}
+
 function Install-CompanionCliTools {
     Write-Step "Installing companion CLI tools (ripgrep, fd, ast-grep, rtk)..."
     $hasScoop = [bool](Get-Command "scoop" -ErrorAction SilentlyContinue)
@@ -110,7 +182,6 @@ function Install-CompanionCliTools {
             Write-Host "  scoop install $pkg"
             & scoop install $pkg
         }
-        # Attempt rtk via scoop or cargo
         if (-not (Get-Command "rtk" -ErrorAction SilentlyContinue)) {
             & scoop install rtk 2>$null
             if ($LASTEXITCODE -ne 0 -and $hasCargo) {
@@ -137,14 +208,12 @@ $py = Find-Python311
 Remove-32BitMinGWFromPath
 
 # 2. Build release binary (rename locked running exe cleanly on Windows if active in an MCP client)
-$OldBinaryPath = "$BinaryPath.old"
-if (Test-Path $OldBinaryPath) {
-    Remove-Item $OldBinaryPath -Force -ErrorAction SilentlyContinue
-}
-if (Test-Path $BinaryPath) {
+Get-ChildItem "$BuiltBinaryPath*.old" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+if (Test-Path $BuiltBinaryPath) {
     try {
-        Move-Item -Path $BinaryPath -Destination $OldBinaryPath -Force -ErrorAction Stop
-        Write-WarnMsg "Moved active fast-nav-mcp.exe to .old so Cargo can emit fresh release binary."
+        $staleName = "fast-nav-mcp.$([System.Guid]::NewGuid().ToString('N').Substring(0,8)).old"
+        Rename-Item -Path $BuiltBinaryPath -NewName $staleName -Force -ErrorAction Stop
+        Write-WarnMsg "Moved active target\release\fast-nav-mcp.exe to $staleName so Cargo can emit fresh release binary."
     } catch {
         # Best effort; proceed with cargo build
     }
@@ -160,21 +229,31 @@ try {
     Pop-Location
 }
 
-if (-not (Test-Path $BinaryPath)) {
-    throw "Expected binary not found at $BinaryPath"
+if (-not (Test-Path $BuiltBinaryPath)) {
+    throw "Expected binary not found at $BuiltBinaryPath"
 }
 
-$versionOut = & $BinaryPath --version
-$schemaOut = & $BinaryPath --schema-stats
-Write-Ok "Built $versionOut ($schemaOut)"
+# 3. Install binary to $HOME\.local\bin\fast-nav-mcp.exe & update User PATH
+Write-Step "Installing binary to $InstalledBinaryPath..."
+Install-BinaryWithRotation -SourceExe $BuiltBinaryPath -DestDir $InstallDir -DestExe $InstalledBinaryPath
 
-# 3. Optional companion CLI tools
+if (-not $NoPath) {
+    Ensure-UserPathContains -DirPath $InstallDir
+} else {
+    Write-WarnMsg "Skipped User PATH update (-NoPath)."
+}
+
+$versionOut = & $InstalledBinaryPath --version
+$schemaOut = & $InstalledBinaryPath --schema-stats
+Write-Ok "Installed $versionOut ($schemaOut) at $InstalledBinaryPath"
+
+# 4. Optional companion CLI tools
 if ($InstallCliTools) {
     Install-CompanionCliTools
 }
 
-# 4. Sync agents (+ optional project scan roots)
-$commonArgs = @($SyncScript, "--binary", $BinaryPath)
+# 5. Sync agents (+ optional project scan roots) using installed binary path
+$commonArgs = @($SyncScript, "--binary", $InstalledBinaryPath)
 if ($OnlyInstalled) {
     $commonArgs += "--only-installed"
 }
@@ -189,7 +268,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "sync_agents.py --apply failed with exit code $LASTEXITCODE"
 }
 
-# 5. Verify deployment
+# 6. Verify deployment
 Write-Step "Verifying installation..."
 & $py.Cmd @($py.Prefix + $commonArgs + @("--verify"))
 if ($LASTEXITCODE -ne 0) {

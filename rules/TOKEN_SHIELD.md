@@ -11,7 +11,7 @@
 - Before any rename or refactor, run `symbol_refs(root, symbol)` (AST + trigram catches comments, strings, XAML).
 - Isolate noisy multi-file exploration, search, or test-log triage in subagents; return compact summaries only.
 - Apply surgical edits; for repetitive multi-hunk refactors across files, run a deterministic Python/AST script.
-- Wrap verbose CLI checks (`git status/diff/log`, `dotnet test`, `pytest`, `cargo test`) with `rtk` fail-open.
+- Wrap verbose CLI checks (`git status/diff/log/show`, `gh`, `dotnet build/test`, `cargo test/clippy/build`, `pytest`, `ruff`, `mypy`) with `rtk` fail-open.
 - Fail-open invariant: never hide, summarize away, or truncate stderr, compiler errors, stack traces, or exit != 0 output.
 - Prose style: Caveman-concise, zero filler, direct facts; keep code, identifiers, paths, and error text verbatim.
 

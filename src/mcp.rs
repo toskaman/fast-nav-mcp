@@ -1,39 +1,98 @@
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use rusqlite::Connection;
 use serde_json::{json, Value};
 
+use crate::indexer::{clean_canonical, open_and_sync, sync_connection};
 use crate::provisioner::{ensure_project_optimized, git_focus};
-use crate::repomap::build_repo_map;
-use crate::search::{locate, symbol_refs};
-use crate::slicer::{read_slices, SliceTarget};
+use crate::repomap::build_repo_map_with_conn;
+use crate::search::{locate_with_conn, symbol_refs_with_conn};
+use crate::slicer::{read_slices_with_conn, SliceTarget};
 
-/// Ultra-compact 6-tool schema (~750-850 tokens total, well below 1,500-token cap).
+const SYNC_TTL: Duration = Duration::from_millis(750);
+
+struct SessionCache {
+    conns: HashMap<PathBuf, (Connection, Instant)>,
+}
+
+impl SessionCache {
+    fn new() -> Self {
+        Self {
+            conns: HashMap::new(),
+        }
+    }
+
+    fn get_or_sync(&mut self, root: &Path) -> Result<&Connection, String> {
+        let canon = clean_canonical(root);
+        if !canon.exists() {
+            return Err(format!("Root path does not exist: {}", canon.display()));
+        }
+        let now = Instant::now();
+        if !self.conns.contains_key(&canon) {
+            let conn = open_and_sync(&canon)?;
+            self.conns.insert(canon.clone(), (conn, Instant::now()));
+        } else if let Some((conn, last_sync)) = self.conns.get_mut(&canon) {
+            if now.duration_since(*last_sync) >= SYNC_TTL {
+                sync_connection(conn, &canon)?;
+                *last_sync = Instant::now();
+            }
+        }
+        Ok(&self
+            .conns
+            .get(&canon)
+            .ok_or_else(|| "session cache missing entry".to_string())?
+            .0)
+    }
+
+    fn get_cached(&self, root: &Path) -> Option<&Connection> {
+        let canon = clean_canonical(root);
+        self.conns.get(&canon).map(|(c, _)| c)
+    }
+}
+
+/// Ultra-compact 6-tool schema with MCP 2025 ToolAnnotations (strictly <= 600 tokens).
 pub fn tool_definitions() -> Value {
+    let ro = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    });
+    let rw = json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    });
     json!([
         {
             "name": "repo_map",
-            "description": "PageRank-ranked symbol map biased on focus_files and git dirty files within token budget.",
+            "description": "PageRank symbol map (focus/dirty biased).",
+            "annotations": ro,
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "root": { "type": "string", "description": "Repo root path" },
-                    "focus_files": { "type": "array", "items": { "type": "string" }, "description": "Priority relative paths" },
-                    "max_tokens": { "type": "integer", "default": 1024, "description": "Token budget" }
+                    "root": { "type": "string" },
+                    "focus_files": { "type": "array", "items": { "type": "string" } },
+                    "max_tokens": { "type": "integer", "default": 1024 }
                 },
                 "required": ["root"]
             }
         },
         {
             "name": "locate",
-            "description": "Fast TSV search via symbols, FTS5 trigram, file paths, or parallel regex.",
+            "description": "TSV search: symbol, trigram, files, regex.",
+            "annotations": ro,
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "root": { "type": "string", "description": "Repo root path" },
-                    "query": { "type": "string", "description": "Symbol, literal, path, or regex" },
+                    "root": { "type": "string" },
+                    "query": { "type": "string" },
                     "mode": { "type": "string", "enum": ["auto", "symbol", "trigram", "files", "regex"], "default": "auto" },
-                    "glob": { "type": "string", "description": "Optional path glob filter" },
+                    "glob": { "type": "string" },
                     "limit": { "type": "integer", "default": 25 }
                 },
                 "required": ["root", "query"]
@@ -41,11 +100,12 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "read_slice",
-            "description": "Batch read code by AST symbol or line range; auto-returns full file if <=120 lines.",
+            "description": "Batch read by AST symbol or lines (full<=120L).",
+            "annotations": ro,
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "root": { "type": "string", "description": "Optional base dir for relative paths" },
+                    "root": { "type": "string" },
                     "targets": {
                         "type": "array",
                         "items": {
@@ -66,12 +126,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "symbol_refs",
-            "description": "AST definitions and references plus FTS5 trigram cross-check (catches comments/strings/XAML).",
+            "description": "AST defs/refs + trigram (comments/strings/XAML).",
+            "annotations": ro,
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "root": { "type": "string", "description": "Repo root path" },
-                    "symbol": { "type": "string", "description": "Exact symbol name" },
+                    "root": { "type": "string" },
+                    "symbol": { "type": "string" },
                     "limit": { "type": "integer", "default": 30 }
                 },
                 "required": ["root", "symbol"]
@@ -79,23 +140,25 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "git_focus",
-            "description": "Compact git status, diff stat, recent commits, and hot files.",
+            "description": "Git status, diff stat, commits, hot files.",
+            "annotations": ro,
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "root": { "type": "string", "description": "Repo root path" }
+                    "root": { "type": "string" }
                 },
                 "required": ["root"]
             }
         },
         {
             "name": "ensure_project_optimized",
-            "description": "Idempotently checks or installs TOKEN_SHIELD markers without overwriting existing rules.",
+            "description": "Idempotently sync TOKEN_SHIELD markers.",
+            "annotations": rw,
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "root": { "type": "string", "description": "Project root path" },
-                    "apply": { "type": "boolean", "default": true, "description": "Apply changes or dry-run" }
+                    "root": { "type": "string" },
+                    "apply": { "type": "boolean", "default": true }
                 },
                 "required": ["root"]
             }
@@ -114,6 +177,7 @@ pub fn run_stdio() -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let mut cache = SessionCache::new();
 
     for line_res in stdin.lock().lines() {
         let line = line_res?;
@@ -122,7 +186,7 @@ pub fn run_stdio() -> io::Result<()> {
             continue;
         }
         let resp = match serde_json::from_str::<Value>(trimmed) {
-            Ok(req) => handle_request(&req),
+            Ok(req) => handle_request_with_cache(&req, &mut cache),
             Err(e) => Some(json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
@@ -138,7 +202,13 @@ pub fn run_stdio() -> io::Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn handle_request(req: &Value) -> Option<Value> {
+    let mut cache = SessionCache::new();
+    handle_request_with_cache(req, &mut cache)
+}
+
+fn handle_request_with_cache(req: &Value, cache: &mut SessionCache) -> Option<Value> {
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let id = req.get("id").cloned();
 
@@ -198,7 +268,7 @@ pub fn handle_request(req: &Value) -> Option<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let (text, is_error) = match dispatch_tool(name, &args) {
+            let (text, is_error) = match dispatch_tool(name, &args, cache) {
                 Ok(t) => (t, false),
                 Err(e) => (format!("ERR\t{}", e), true),
             };
@@ -226,7 +296,7 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Missing required string parameter '{}'", key))
 }
 
-fn dispatch_tool(name: &str, args: &Value) -> Result<String, String> {
+fn dispatch_tool(name: &str, args: &Value, cache: &mut SessionCache) -> Result<String, String> {
     match name {
         "repo_map" => {
             let root = Path::new(req_str(args, "root")?);
@@ -243,7 +313,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<String, String> {
                 .get("max_tokens")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1024) as usize;
-            build_repo_map(root, &focus, max_tokens)
+            let conn = cache.get_or_sync(root)?;
+            build_repo_map_with_conn(conn, root, &focus, max_tokens)
         }
         "locate" => {
             let root = Path::new(req_str(args, "root")?);
@@ -251,7 +322,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<String, String> {
             let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("auto");
             let glob = args.get("glob").and_then(|v| v.as_str());
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
-            locate(root, query, mode, glob, limit)
+            let conn = cache.get_or_sync(root)?;
+            locate_with_conn(conn, root, query, mode, glob, limit)
         }
         "read_slice" => {
             let root = args.get("root").and_then(|v| v.as_str()).map(Path::new);
@@ -260,13 +332,15 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<String, String> {
                 .ok_or_else(|| "Missing required array parameter 'targets'".to_string())?;
             let targets: Vec<SliceTarget> = serde_json::from_value(raw_targets.clone())
                 .map_err(|e| format!("Invalid 'targets': {}", e))?;
-            Ok(read_slices(root, &targets))
+            let conn = root.and_then(|r| cache.get_cached(r));
+            Ok(read_slices_with_conn(root, conn, &targets))
         }
         "symbol_refs" => {
             let root = Path::new(req_str(args, "root")?);
             let symbol = req_str(args, "symbol")?;
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
-            symbol_refs(root, symbol, limit)
+            let conn = cache.get_or_sync(root)?;
+            symbol_refs_with_conn(conn, root, symbol, limit)
         }
         "git_focus" => {
             let root = Path::new(req_str(args, "root")?);

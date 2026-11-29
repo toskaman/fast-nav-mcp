@@ -10,57 +10,27 @@ use crate::indexer::clean_canonical;
 pub const MARKER_START: &str = "<!-- TOKEN_SHIELD_START -->";
 pub const MARKER_END: &str = "<!-- TOKEN_SHIELD_END -->";
 
-/// 100% static KV-cache-friendly rule block (zero timestamps or dynamic variables).
-pub const TOKEN_SHIELD_BLOCK: &str = "<!-- TOKEN_SHIELD_START -->
-## Token Shield & FastNav Protocol (Static)
+/// 100% static KV-cache-friendly rule block (single source of truth from `rules/TOKEN_SHIELD.md`).
+pub const TOKEN_SHIELD_BLOCK: &str = include_str!("../rules/TOKEN_SHIELD.md");
 
-### 1. File Targeting (MCP First)
-- Start any repo task with `git_focus(root)` and `repo_map(root, focus_files?, max_tokens=1024)`.
-- Locate files, symbols, or literals with `locate(root, query, mode=\"auto\"|\"symbol\"|\"trigram\"|\"files\"|\"regex\")`.
-- Read code in batches via `read_slice(targets)` (AST symbol or line range; auto-reads files <=120 lines).
-- Fallback only if MCP unavailable: `rg` / `fd` / `ast-grep` (`sg`). Never dump files >150 lines without a target.
+fn normalized_token_shield_block() -> String {
+    TOKEN_SHIELD_BLOCK.replace("\r\n", "\n").trim().to_string()
+}
 
-### 2. Token Shield & Precision
-- Before any rename or refactor, run `symbol_refs(root, symbol)` (AST + trigram catches comments, strings, XAML).
-- Isolate noisy multi-file exploration, search, or test-log triage in subagents; return compact summaries only.
-- Apply surgical edits; for repetitive multi-hunk refactors across files, run a deterministic Python/AST script.
-- Wrap verbose CLI checks (`git status/diff/log`, `dotnet test`, `pytest`, `cargo test`) with `rtk` fail-open.
-- Fail-open invariant: never hide, summarize away, or truncate stderr, compiler errors, stack traces, or exit != 0 output.
-- Prose style: Caveman-concise, zero filler, direct facts; keep code, identifiers, paths, and error text verbatim.
+fn cursor_rule_content(block: &str) -> String {
+    format!(
+        "---\ndescription: Token Shield & FastNav MCP navigation protocol\nglobs:\nalwaysApply: true\n---\n{}\n",
+        block
+    )
+}
 
-### 3. Project Auto-Optimization
-- If a workspace contains source code and lacks `TOKEN_SHIELD_START` in project rules, call `ensure_project_optimized(root, apply=true)` once.
-<!-- TOKEN_SHIELD_END -->";
-
-const CURSOR_RULE_CONTENT: &str = "---
-description: Token Shield & FastNav MCP navigation protocol
-globs:
-alwaysApply: true
----
-<!-- TOKEN_SHIELD_START -->
-## Token Shield & FastNav Protocol (Static)
-
-### 1. File Targeting (MCP First)
-- Start any repo task with `git_focus(root)` and `repo_map(root, focus_files?, max_tokens=1024)`.
-- Locate files, symbols, or literals with `locate(root, query, mode=\"auto\"|\"symbol\"|\"trigram\"|\"files\"|\"regex\")`.
-- Read code in batches via `read_slice(targets)` (AST symbol or line range; auto-reads files <=120 lines).
-- Fallback only if MCP unavailable: `rg` / `fd` / `ast-grep` (`sg`). Never dump files >150 lines without a target.
-
-### 2. Token Shield & Precision
-- Before any rename or refactor, run `symbol_refs(root, symbol)` (AST + trigram catches comments, strings, XAML).
-- Isolate noisy multi-file exploration, search, or test-log triage in subagents; return compact summaries only.
-- Apply surgical edits; for repetitive multi-hunk refactors across files, run a deterministic Python/AST script.
-- Wrap verbose CLI checks (`git status/diff/log`, `dotnet test`, `pytest`, `cargo test`) with `rtk` fail-open.
-- Fail-open invariant: never hide, summarize away, or truncate stderr, compiler errors, stack traces, or exit != 0 output.
-- Prose style: Caveman-concise, zero filler, direct facts; keep code, identifiers, paths, and error text verbatim.
-
-### 3. Project Auto-Optimization
-- If a workspace contains source code and lacks `TOKEN_SHIELD_START` in project rules, call `ensure_project_optimized(root, apply=true)` once.
-<!-- TOKEN_SHIELD_END -->
-";
+pub fn has_git_dir(root: &Path) -> bool {
+    root.join(".git").exists()
+}
 
 fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(root)
         .args(args)
@@ -79,6 +49,9 @@ fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
 
 pub fn git_dirty_paths(root: &Path) -> HashSet<String> {
     let mut set = HashSet::new();
+    if !has_git_dir(root) {
+        return set;
+    }
     let Ok(out) = run_git(root, &["status", "--porcelain"]) else {
         return set;
     };
@@ -103,8 +76,38 @@ pub fn git_focus(root: &Path) -> Result<String, String> {
     if !canon.exists() {
         return Err(format!("Root path does not exist: {}", canon.display()));
     }
+    if !has_git_dir(&canon) {
+        return Ok(format!(
+            "# GIT_FOCUS root={} [not_git: no .git]\n",
+            canon.display()
+        ));
+    }
 
-    let status = match run_git(&canon, &["status", "--short", "--branch"]) {
+    let (status_res, recent_res) = std::thread::scope(|s| {
+        let h_status = s.spawn(|| run_git(&canon, &["status", "--short", "--branch"]));
+        let h_log = s.spawn(|| {
+            run_git(
+                &canon,
+                &[
+                    "log",
+                    "-n",
+                    "5",
+                    "--name-only",
+                    "--pretty=format:COMMIT\t%h\t%cr\t%s",
+                ],
+            )
+        });
+        (
+            h_status
+                .join()
+                .unwrap_or_else(|_| Err("git status thread panicked".into())),
+            h_log
+                .join()
+                .unwrap_or_else(|_| Err("git log thread panicked".into())),
+        )
+    });
+
+    let status = match status_res {
         Ok(s) => s,
         Err(e) => {
             return Ok(format!(
@@ -114,19 +117,26 @@ pub fn git_focus(root: &Path) -> Result<String, String> {
             ))
         }
     };
-    let diff_stat = run_git(&canon, &["diff", "--stat"]).unwrap_or_default();
-    let staged_stat = run_git(&canon, &["diff", "--cached", "--stat"]).unwrap_or_default();
-    let recent = run_git(
-        &canon,
-        &[
-            "log",
-            "-n",
-            "5",
-            "--name-only",
-            "--pretty=format:COMMIT\t%h\t%cr\t%s",
-        ],
-    )
-    .unwrap_or_default();
+    let recent = recent_res.unwrap_or_default();
+
+    // Only invoke diff --stat / diff --cached --stat when status reports modifications
+    let has_changes = status
+        .lines()
+        .any(|l| !l.trim().is_empty() && !l.starts_with("## "));
+
+    let (diff_stat, staged_stat) = if has_changes {
+        std::thread::scope(|s| {
+            let h_diff = s.spawn(|| run_git(&canon, &["diff", "--stat"]).unwrap_or_default());
+            let h_staged =
+                s.spawn(|| run_git(&canon, &["diff", "--cached", "--stat"]).unwrap_or_default());
+            (
+                h_diff.join().unwrap_or_default(),
+                h_staged.join().unwrap_or_default(),
+            )
+        })
+    } else {
+        (String::new(), String::new())
+    };
 
     // Collect recent hot files (deduplicated, max 12)
     let mut hot_files: Vec<String> = Vec::new();
@@ -192,6 +202,7 @@ pub fn ensure_project_optimized(root: &Path, apply: bool) -> Result<String, Stri
         ));
     }
 
+    let block = normalized_token_shield_block();
     let mut rows: Vec<(String, String, String)> = Vec::new(); // (status, rel_file, detail)
 
     // 1. Detect existing instruction files; never overwrite outside markers
@@ -202,7 +213,9 @@ pub fn ensure_project_optimized(root: &Path, apply: bool) -> Result<String, Stri
         let full = canon.join(rel);
         if full.exists() && full.is_file() {
             found_any = true;
-            let (status, detail) = sync_marked_file(&full, TOKEN_SHIELD_BLOCK, apply)?;
+            // Prepend for CLAUDE.md (KV-cache prefix alignment with sync_agents.py)
+            let prepend = rel.eq_ignore_ascii_case("CLAUDE.md");
+            let (status, detail) = sync_marked_file(&full, &block, prepend, apply)?;
             rows.push((status, rel.to_string(), detail));
         }
     }
@@ -211,7 +224,7 @@ pub fn ensure_project_optimized(root: &Path, apply: bool) -> Result<String, Stri
     if !found_any {
         let full = canon.join("AGENTS.md");
         if apply {
-            fs::write(&full, format!("{}\n", TOKEN_SHIELD_BLOCK))
+            fs::write(&full, format!("{}\n", block))
                 .map_err(|e| format!("write AGENTS.md: {}", e))?;
             rows.push((
                 "created".into(),
@@ -223,16 +236,12 @@ pub fn ensure_project_optimized(root: &Path, apply: bool) -> Result<String, Stri
         }
     }
 
-    // 2. Normalize CRLF check for sync_marked_file
-    // 2b. Maintain .agents/rules/token-shield.md and .cursor/rules/token-shield.mdc
+    // 2. Maintain .agents/rules/token-shield.md and .cursor/rules/token-shield.mdc
     for (rel_path, desired_body) in [
-        (
-            ".agents/rules/token-shield.md",
-            format!("{}\n", TOKEN_SHIELD_BLOCK),
-        ),
+        (".agents/rules/token-shield.md", format!("{}\n", block)),
         (
             ".cursor/rules/token-shield.mdc",
-            CURSOR_RULE_CONTENT.to_string(),
+            cursor_rule_content(&block),
         ),
     ] {
         let rule_path = canon.join(rel_path);
@@ -287,7 +296,12 @@ pub fn ensure_project_optimized(root: &Path, apply: bool) -> Result<String, Stri
     Ok(out)
 }
 
-fn sync_marked_file(path: &Path, block: &str, apply: bool) -> Result<(String, String), String> {
+fn sync_marked_file(
+    path: &Path,
+    block: &str,
+    prepend: bool,
+    apply: bool,
+) -> Result<(String, String), String> {
     let content = fs::read_to_string(path)
         .map_err(|e| format!("read {}: {}", path.display(), e))?
         .replace("\r\n", "\n");
@@ -311,10 +325,27 @@ fn sync_marked_file(path: &Path, block: &str, apply: bool) -> Result<(String, St
         }
     }
 
-    // Markers absent: append cleanly without modifying existing content
+    // Markers absent: prepend (CLAUDE.md KV-cache prefix) or append cleanly without modifying existing content
     if !apply {
-        return Ok(("missing_markers".into(), "would_append_block".into()));
+        let detail = if prepend {
+            "would_prepend_block"
+        } else {
+            "would_append_block"
+        };
+        return Ok(("missing_markers".into(), detail.into()));
     }
+
+    if prepend {
+        let body = content.trim_start_matches('\n');
+        let prepended = if body.is_empty() {
+            format!("{}\n", block)
+        } else {
+            format!("{}\n\n{}", block, body)
+        };
+        fs::write(path, prepended).map_err(|e| format!("prepend {}: {}", path.display(), e))?;
+        return Ok(("injected".into(), "prepended_preserving_existing".into()));
+    }
+
     let sep = if content.ends_with("\n\n") || content.is_empty() {
         ""
     } else if content.ends_with('\n') {

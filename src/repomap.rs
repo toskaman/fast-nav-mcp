@@ -4,7 +4,9 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use crate::indexer::{clean_canonical, open_and_sync};
-use crate::provisioner::git_dirty_paths;
+use crate::provisioner::{git_dirty_paths, has_git_dir};
+
+const MAX_SIG_CHARS: usize = 75;
 
 #[derive(Clone)]
 struct SymRow {
@@ -20,6 +22,16 @@ fn est_tokens(s: &str) -> usize {
     s.len().div_ceil(4)
 }
 
+fn clip_sig(sig: &str, max_chars: usize) -> String {
+    if sig.chars().count() <= max_chars {
+        sig.to_string()
+    } else {
+        let short: String = sig.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{}...", short)
+    }
+}
+
+#[allow(dead_code)]
 pub fn build_repo_map(
     root: &Path,
     focus_files: &[String],
@@ -132,8 +144,12 @@ pub fn build_repo_map_with_conn(
         }
     }
 
-    // 4. Personalization vector biased on focus_files + git dirty files
-    let dirty = git_dirty_paths(&canon);
+    // 4. Personalization vector biased on focus_files + git dirty files (skip git spawn if no .git)
+    let dirty = if has_git_dir(&canon) {
+        git_dirty_paths(&canon)
+    } else {
+        HashSet::new()
+    };
     let norm_focus: Vec<String> = focus_files
         .iter()
         .map(|f| {
@@ -237,7 +253,15 @@ pub fn build_repo_map_with_conn(
         used_tokens += fl_tok;
         shown_files += 1;
 
-        let max_syms_for_file = if is_focus[fidx] { 24 } else { 10 };
+        let max_syms_for_file = if is_focus[fidx] {
+            16
+        } else if is_dirty[fidx] {
+            8
+        } else if n > 50 {
+            5
+        } else {
+            7
+        };
         let syms = &file_syms[fidx];
         for (count, s) in syms.iter().enumerate() {
             if count >= max_syms_for_file {
@@ -251,9 +275,10 @@ pub fn build_repo_map_with_conn(
                 break;
             }
             let indent = if s.parent.is_empty() { "  " } else { "    " };
+            let sig = clip_sig(&s.signature, MAX_SIG_CHARS);
             let line = format!(
                 "{}L{}-{} [{}] {}\n",
-                indent, s.start_line, s.end_line, s.kind, s.signature
+                indent, s.start_line, s.end_line, s.kind, sig
             );
             let lt = est_tokens(&line);
             if used_tokens + lt > budget {

@@ -5,14 +5,15 @@ FastNavMCP Cross-Agent & Multi-Project Synchronizer (Windows / macOS / Linux, Py
 Features:
 - Auto-detects `fast-nav-mcp` binary across Windows, macOS, and Linux (`target/release`, `~/.local/bin`, `PATH`).
 - Registers `fast-nav` MCP server across Antigravity, Claude Code, Claude Desktop,
-  OpenAI Codex (safe TOML), OpenCode (`mcp` schema), Cursor, Gemini CLI, and Windsurf.
-- Respects `$XDG_CONFIG_HOME`, `$CODEX_HOME`, `$GEMINI_CLI_HOME`, and OS-native Claude Desktop paths.
+  OpenAI Codex (safe TOML), OpenCode (`mcp` schema), Cursor, Gemini CLI, Windsurf,
+  Muse CLI (`$XDG_CONFIG_HOME/muse/settings.json` with `schema_version: 1`), and Cline.
+- Respects `$XDG_CONFIG_HOME`, `$CODEX_HOME`, `$GEMINI_CLI_HOME`, and OS-native config paths.
 - Supports `--only-installed` to avoid creating configs for agents not present on the machine.
 - Injects/updates 100% static KV-cache-safe `TOKEN_SHIELD` rule blocks idempotently
   with automatic `.bak` backups and zero destruction of existing user rules.
-- Syncs `skills/fast-nav/` to agent skill directories.
+- Syncs `skills/fast-nav/` to agent skill directories (including Muse CLI, Cline, and Gemini CLI).
 - Installs a standalone copy of `claude_pretool_optimizer.py` into `~/.claude/hooks/`
-  and registers fail-open `SessionStart` + `PreToolUse` hooks in `~/.claude/settings.json`.
+  and registers fail-open `SessionStart` + `PreToolUse` hooks (`python -I -S`) in `~/.claude/settings.json`.
 - Scans and optimizes multiple project roots idempotently.
 """
 
@@ -53,7 +54,7 @@ FALLBACK_TOKEN_SHIELD_BLOCK = """<!-- TOKEN_SHIELD_START -->
 - Before any rename or refactor, run `symbol_refs(root, symbol)` (AST + trigram catches comments, strings, XAML).
 - Isolate noisy multi-file exploration, search, or test-log triage in subagents; return compact summaries only.
 - Apply surgical edits; for repetitive multi-hunk refactors across files, run a deterministic Python/AST script.
-- Wrap verbose CLI checks (`git status/diff/log`, `dotnet test`, `pytest`, `cargo test`) with `rtk` fail-open.
+- Wrap verbose CLI checks (`git status/diff/log/show`, `gh`, `dotnet build/test`, `cargo test/clippy/build`, `pytest`, `ruff`, `mypy`) with `rtk` fail-open.
 - Fail-open invariant: never hide, summarize away, or truncate stderr, compiler errors, stack traces, or exit != 0 output.
 - Prose style: Caveman-concise, zero filler, direct facts; keep code, identifiers, paths, and error text verbatim.
 
@@ -182,19 +183,39 @@ def resolve_agent_paths(
 
     if plat.startswith("win"):
         if appdata is not None:
-            roaming = appdata
+            editor_config_root = appdata
         else:
             appdata_raw = (environ.get("APPDATA") or "").strip()
-            roaming = Path(appdata_raw) if appdata_raw else (home / "AppData" / "Roaming")
-        claude_desktop_dir = roaming / "Claude"
+            editor_config_root = Path(appdata_raw) if appdata_raw else (home / "AppData" / "Roaming")
     elif plat == "darwin":
-        claude_desktop_dir = home / "Library" / "Application Support" / "Claude"
+        editor_config_root = home / "Library" / "Application Support"
     else:
-        claude_desktop_dir = xdg_config / "Claude"
+        editor_config_root = xdg_config
 
+    localappdata_raw = (environ.get("LOCALAPPDATA") or "").strip()
+    if localappdata_raw:
+        muse_win_cmd = Path(localappdata_raw) / "Programs" / "muse" / "muse.cmd"
+    else:
+        muse_win_cmd = home / "AppData" / "Local" / "Programs" / "muse" / "muse.cmd"
+
+    claude_desktop_dir = editor_config_root / "Claude"
     opencode_dir = xdg_config / "opencode"
+    muse_dir = xdg_config / "muse"
     claude_dir = home / ".claude"
     windsurf_dir = home / ".codeium" / "windsurf"
+
+    cline_dir = home / ".cline"
+    cline_data_dir = cline_dir / "data"
+    cline_docs_dir = home / "Documents" / "Cline"
+    cline_antigravity_dir = (
+        editor_config_root / "Antigravity" / "User" / "globalStorage" / "saoudrizwan.claude-dev"
+    )
+    cline_vscode_dir = (
+        editor_config_root / "Code" / "User" / "globalStorage" / "saoudrizwan.claude-dev"
+    )
+    cline_cursor_dir = (
+        editor_config_root / "Cursor" / "User" / "globalStorage" / "saoudrizwan.claude-dev"
+    )
 
     return {
         "xdg_config": xdg_config,
@@ -206,6 +227,23 @@ def resolve_agent_paths(
         "opencode_config": opencode_dir / "opencode.json",
         "opencode_agents": opencode_dir / "AGENTS.md",
         "opencode_skills": opencode_dir / "skills" / "fast-nav",
+        "muse_dir": muse_dir,
+        "muse_settings": muse_dir / "settings.json",
+        "muse_rules": muse_dir / "AGENTS.md",
+        "muse_skill": muse_dir / "skills" / "fast-nav",
+        "muse_win_cmd": muse_win_cmd,
+        "cline_dir": cline_dir,
+        "cline_data_dir": cline_data_dir,
+        "cline_cli_mcp": cline_data_dir / "settings" / "cline_mcp_settings.json",
+        "cline_docs_dir": cline_docs_dir,
+        "cline_rules": cline_docs_dir / "Rules" / "token-shield.md",
+        "cline_skills": cline_dir / "skills" / "fast-nav",
+        "cline_antigravity_dir": cline_antigravity_dir,
+        "cline_antigravity_mcp": cline_antigravity_dir / "settings" / "cline_mcp_settings.json",
+        "cline_vscode_dir": cline_vscode_dir,
+        "cline_vscode_mcp": cline_vscode_dir / "settings" / "cline_mcp_settings.json",
+        "cline_cursor_dir": cline_cursor_dir,
+        "cline_cursor_mcp": cline_cursor_dir / "settings" / "cline_mcp_settings.json",
         "claude_dir": claude_dir,
         "claude_json": home / ".claude.json",
         "claude_md": claude_dir / "CLAUDE.md",
@@ -221,6 +259,7 @@ def resolve_agent_paths(
         "gemini_rule": gemini_home / "config" / "rules" / "token-shield.md",
         "gemini_md": gemini_home / "GEMINI.md",
         "gemini_skills": gemini_home / "config" / "skills" / "fast-nav",
+        "gemini_cli_skill": gemini_home / "skills" / "fast-nav",
         "cursor_dir": home / ".cursor",
         "cursor_mcp": home / ".cursor" / "mcp.json",
         "windsurf_dir": windsurf_dir,
@@ -247,12 +286,37 @@ def detect_installed_agents(
         "claude_desktop": paths["claude_desktop_dir"].exists(),
         "codex": paths["codex_home"].exists() or which_fn("codex") is not None,
         "opencode": paths["opencode_dir"].exists() or which_fn("opencode") is not None,
+        "muse": paths["muse_dir"].is_dir()
+        or which_fn("muse") is not None
+        or paths["muse_win_cmd"].is_file(),
+        "cline": paths["cline_dir"].is_dir()
+        or paths["cline_docs_dir"].is_dir()
+        or paths["cline_antigravity_dir"].is_dir()
+        or paths["cline_vscode_dir"].is_dir()
+        or paths["cline_cursor_dir"].is_dir(),
         "cursor": paths["cursor_dir"].exists() or which_fn("cursor") is not None,
         "windsurf": paths["windsurf_dir"].exists()
         or paths["windsurf_dir"].parent.exists()
         or which_fn("windsurf") is not None,
         "agents_shared": paths["agents_dir"].exists(),
     }
+
+
+def detect_cline_mcp_targets(paths: dict[str, Path]) -> list[Path]:
+    """Returns all detected Cline MCP config files, defaulting to CLI path if none detected yet."""
+    targets: list[Path] = []
+    if paths["cline_data_dir"].is_dir() or paths["cline_cli_mcp"].is_file():
+        targets.append(paths["cline_cli_mcp"])
+    for dir_key, mcp_key in (
+        ("cline_antigravity_dir", "cline_antigravity_mcp"),
+        ("cline_vscode_dir", "cline_vscode_mcp"),
+        ("cline_cursor_dir", "cline_cursor_mcp"),
+    ):
+        if paths[dir_key].is_dir() or paths[mcp_key].is_file():
+            targets.append(paths[mcp_key])
+    if not targets:
+        targets.append(paths["cline_cli_mcp"])
+    return targets
 
 
 def load_canonical_block() -> str:
@@ -407,11 +471,134 @@ def sync_standard_mcp_json(path: Path, binary_path: str, *, apply: bool) -> Acti
     return ActionResult("updated" if existed else "created", str(path), "mcpServers.fast-nav")
 
 
+def sync_muse_settings_json(path: Path, binary_path: str, *, apply: bool) -> ActionResult:
+    """
+    Syncs Muse CLI (`$XDG_CONFIG_HOME/muse/settings.json`):
+    - Preserves all existing user keys.
+    - Guarantees `"schema_version": 1` (required at Muse startup).
+    - Sets `mcpServers["fast-nav"] = {"command": binary_path, "args": []}`.
+    """
+    if path.exists():
+        raw = path.read_text(encoding="utf-8-sig")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            return ActionResult("error", str(path), f"invalid_json_untouched: {exc.msg}")
+        if not isinstance(data, dict):
+            return ActionResult("error", str(path), "root_not_json_object")
+    else:
+        data = {"schema_version": 1}
+
+    schema_val = data.get("schema_version")
+    schema_ok = isinstance(schema_val, int) and not isinstance(schema_val, bool) and schema_val >= 1
+
+    servers = data.get("mcpServers")
+    if servers is not None and not isinstance(servers, dict):
+        return ActionResult("error", str(path), "mcpServers_not_object")
+    if servers is None:
+        servers = {}
+        data["mcpServers"] = servers
+
+    existing = servers.get("fast-nav")
+    mcp_ok = (
+        isinstance(existing, dict)
+        and existing.get("command") == binary_path
+        and existing.get("args") == []
+    )
+
+    if schema_ok and mcp_ok:
+        return ActionResult("up_to_date", str(path), "muse.mcpServers.fast-nav")
+
+    if not schema_ok:
+        data["schema_version"] = 1
+
+    if isinstance(existing, dict):
+        merged = dict(existing)
+        merged["command"] = binary_path
+        merged["args"] = []
+        servers["fast-nav"] = merged
+    else:
+        servers["fast-nav"] = {"command": binary_path, "args": []}
+
+    serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    json.loads(serialized)
+
+    action = "would_update" if path.exists() else "would_create"
+    if not apply:
+        return ActionResult(action, str(path), "muse.mcpServers.fast-nav")
+    existed = path.exists()
+    atomic_write_text(path, serialized)
+    return ActionResult("updated" if existed else "created", str(path), "muse.mcpServers.fast-nav")
+
+
+def sync_cline_mcp_json(path: Path, binary_path: str, *, apply: bool) -> ActionResult:
+    """
+    Syncs Cline `cline_mcp_settings.json`:
+    - Sets `mcpServers["fast-nav"]` with `command`, `args`, `disabled`, and `autoApprove`.
+    - Preserves existing `autoApprove` entries and any extra user fields.
+    """
+    if path.exists():
+        raw = path.read_text(encoding="utf-8-sig")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            return ActionResult("error", str(path), f"invalid_json_untouched: {exc.msg}")
+        if not isinstance(data, dict):
+            return ActionResult("error", str(path), "root_not_json_object")
+    else:
+        data = {}
+
+    servers = data.get("mcpServers")
+    if servers is not None and not isinstance(servers, dict):
+        return ActionResult("error", str(path), "mcpServers_not_object")
+    if servers is None:
+        servers = {}
+        data["mcpServers"] = servers
+
+    existing = servers.get("fast-nav")
+    mcp_ok = (
+        isinstance(existing, dict)
+        and existing.get("command") == binary_path
+        and existing.get("args") == []
+        and isinstance(existing.get("disabled"), bool)
+        and isinstance(existing.get("autoApprove"), list)
+    )
+    if mcp_ok:
+        return ActionResult("up_to_date", str(path), "cline.mcpServers.fast-nav")
+
+    if isinstance(existing, dict):
+        merged = dict(existing)
+        merged["command"] = binary_path
+        merged["args"] = []
+        if not isinstance(merged.get("disabled"), bool):
+            merged["disabled"] = False
+        if not isinstance(merged.get("autoApprove"), list):
+            merged["autoApprove"] = []
+        servers["fast-nav"] = merged
+    else:
+        servers["fast-nav"] = {
+            "command": binary_path,
+            "args": [],
+            "disabled": False,
+            "autoApprove": [],
+        }
+
+    serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    json.loads(serialized)
+
+    action = "would_update" if path.exists() else "would_create"
+    if not apply:
+        return ActionResult(action, str(path), "cline.mcpServers.fast-nav")
+    existed = path.exists()
+    atomic_write_text(path, serialized)
+    return ActionResult("updated" if existed else "created", str(path), "cline.mcpServers.fast-nav")
+
+
 def sync_opencode_json(path: Path, binary_path: str, *, apply: bool) -> ActionResult:
     """
     Syncs OpenCode config respecting its native `"mcp"` schema:
       {"mcp": {"fast-nav": {"type": "local", "command": [binary_path], "enabled": true}}}
-    Never invents `"mcpServers"`.
+    Never invents `"mcpServers"` and respects user-selected `"enabled": false`.
     """
     if path.exists():
         raw = path.read_text(encoding="utf-8-sig")
@@ -437,7 +624,7 @@ def sync_opencode_json(path: Path, binary_path: str, *, apply: bool) -> ActionRe
         isinstance(existing, dict)
         and existing.get("type") == "local"
         and existing.get("command") == desired_cmd
-        and existing.get("enabled", True) is True
+        and isinstance(existing.get("enabled"), bool)
     )
     skill_perm_ok = True
     perm = data.get("permission")
@@ -454,7 +641,8 @@ def sync_opencode_json(path: Path, binary_path: str, *, apply: bool) -> ActionRe
         merged = dict(existing)
         merged["type"] = "local"
         merged["command"] = desired_cmd
-        merged.setdefault("enabled", True)
+        if not isinstance(merged.get("enabled"), bool):
+            merged["enabled"] = True
         mcp_section["fast-nav"] = merged
     else:
         mcp_section["fast-nav"] = {
@@ -578,7 +766,7 @@ def _ensure_executable_bit(path: Path) -> None:
 
 
 def sync_claude_hooks(settings_path: Path, hook_script: Path, *, apply: bool) -> ActionResult:
-    """Registers fail-open `SessionStart` and `PreToolUse` (Bash) hooks in `~/.claude/settings.json`."""
+    """Registers fail-open `SessionStart` and `PreToolUse` (Bash) hooks (`-I -S`) in `~/.claude/settings.json`."""
     if settings_path.exists():
         raw = settings_path.read_text(encoding="utf-8-sig")
         try:
@@ -599,8 +787,8 @@ def sync_claude_hooks(settings_path: Path, hook_script: Path, *, apply: bool) ->
 
     script_str = str(hook_script)
     py_exe = sys.executable
-    session_cmd = f'"{py_exe}" "{script_str}" --event SessionStart'
-    pretool_cmd = f'"{py_exe}" "{script_str}" --event PreToolUse'
+    session_cmd = f'"{py_exe}" -I -S "{script_str}" --event SessionStart'
+    pretool_cmd = f'"{py_exe}" -I -S "{script_str}" --event PreToolUse'
 
     changed = False
     changed |= _ensure_claude_hook_event(hooks, "SessionStart", None, session_cmd)
@@ -640,7 +828,11 @@ def _ensure_claude_hook_event(
             continue
         for h in subhooks:
             if isinstance(h, dict) and marker in str(h.get("command", "")):
-                if h.get("command") == command and (matcher is None or entry.get("matcher") == matcher):
+                if (
+                    h.get("type") == "command"
+                    and h.get("command") == command
+                    and (matcher is None or entry.get("matcher") == matcher)
+                ):
                     return False
                 h["type"] = "command"
                 h["command"] = command
@@ -868,7 +1060,7 @@ def sync_all_agents(
         results.append(ActionResult("skipped", str(target), f"not_installed:{family}"))
         return False
 
-    # 1. MCP Server Registrations (9 files across 8 agent clients)
+    # 1. MCP Server Registrations across supported agent clients
     standard_mcp_targets: list[tuple[str, Path]] = [
         ("antigravity", paths["gemini_mcp_config"]),
         ("antigravity", paths["antigravity_config"]),
@@ -886,6 +1078,12 @@ def sync_all_agents(
         results.append(sync_codex_toml(paths["codex_config"], binary_path, apply=apply))
     if enabled("opencode", paths["opencode_config"]):
         results.append(sync_opencode_json(paths["opencode_config"], binary_path, apply=apply))
+    if enabled("muse", paths["muse_settings"]):
+        results.append(sync_muse_settings_json(paths["muse_settings"], binary_path, apply=apply))
+
+    for cline_mcp in detect_cline_mcp_targets(paths):
+        if enabled("cline", cline_mcp):
+            results.append(sync_cline_mcp_json(cline_mcp, binary_path, apply=apply))
 
     # 2. Global Rules (100% static KV-cache prefix)
     rule_targets: list[tuple[str, Path, str]] = [
@@ -893,6 +1091,8 @@ def sync_all_agents(
         ("claude_code", paths["claude_md"], "prepend"),
         ("codex", paths["codex_agents"], "append"),
         ("opencode", paths["opencode_agents"], "append"),
+        ("muse", paths["muse_rules"], "append"),
+        ("cline", paths["cline_rules"], "dedicated"),
         ("gemini_cli", paths["gemini_md"], "append"),
         ("windsurf", paths["windsurf_rules"], "append"),
     ]
@@ -900,13 +1100,16 @@ def sync_all_agents(
         if enabled(family, target):
             results.append(sync_marked_markdown(target, block, mode=mode, apply=apply))
 
-    # 3. Skill Sync (5 agent skill directories)
+    # 3. Skill Sync (8 agent skill directories)
     skill_targets: list[tuple[str, Path]] = [
         ("antigravity", paths["gemini_skills"]),
+        ("gemini_cli", paths["gemini_cli_skill"]),
         ("agents_shared", paths["agents_skills"]),
         ("claude_code", paths["claude_skills"]),
         ("codex", paths["codex_skills"]),
         ("opencode", paths["opencode_skills"]),
+        ("muse", paths["muse_skill"]),
+        ("cline", paths["cline_skills"]),
     ]
     for family, dst in skill_targets:
         if enabled(family, dst):

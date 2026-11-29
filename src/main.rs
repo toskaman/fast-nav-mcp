@@ -27,17 +27,18 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    use rusqlite::Connection;
     use serde_json::json;
     use tempfile::TempDir;
 
-    use crate::indexer::{db_path_for_root, open_and_sync_at};
-    use crate::mcp::{handle_request, schema_stats};
+    use crate::indexer::{db_path_for_root, open_and_sync_at, sync_connection};
+    use crate::mcp::{handle_request, schema_stats, tool_definitions};
     use crate::provisioner::{ensure_project_optimized, git_focus, MARKER_END, MARKER_START};
     use crate::repomap::build_repo_map_with_conn;
     use crate::search::{
         build_trigram_fts_query, glob_match, locate_with_conn, symbol_refs_with_conn,
     };
-    use crate::slicer::{read_slices, SliceTarget};
+    use crate::slicer::{read_slices, read_slices_with_conn, SliceTarget};
 
     fn create_sample_repo() -> TempDir {
         let dir = TempDir::new().expect("tempdir");
@@ -130,11 +131,27 @@ end
         let (bytes, tokens) = schema_stats();
         assert!(bytes > 200);
         assert!(
-            tokens < 1500,
-            "MCP schema too large: {} tokens ({} bytes)",
+            tokens <= 600,
+            "MCP schema exceeded 600-token cap: {} tokens ({} bytes)",
             tokens,
             bytes
         );
+
+        let tools = tool_definitions();
+        let arr = tools.as_array().unwrap();
+        assert_eq!(arr.len(), 6);
+        for t in arr {
+            let name = t["name"].as_str().unwrap();
+            let ann = &t["annotations"];
+            assert_eq!(ann["destructiveHint"], false);
+            assert_eq!(ann["idempotentHint"], true);
+            assert_eq!(ann["openWorldHint"], false);
+            if name == "ensure_project_optimized" {
+                assert_eq!(ann["readOnlyHint"], false);
+            } else {
+                assert_eq!(ann["readOnlyHint"], true);
+            }
+        }
     }
 
     #[test]
@@ -202,7 +219,7 @@ end
         .unwrap();
         assert!(ps_res.contains("scripts/deploy.ps1"));
 
-        // Trigram literal search (detail='none')
+        // Trigram literal search (contentless_delete + detail='none')
         let tri_res =
             locate_with_conn(&conn, repo.path(), "balance docs", "trigram", None, 10).unwrap();
         assert!(tri_res.contains("src/pipeline.rs"));
@@ -220,6 +237,189 @@ end
 
         assert!(glob_match("**/*.rs", "src/engine.rs"));
         assert!(!glob_match("*.ts", "src/engine.rs"));
+    }
+
+    #[test]
+    fn test_fts5_contentless_delete_and_legacy_migration() {
+        let repo = create_sample_repo();
+        let db = repo.path().join("_test_contentless.db");
+
+        // Seed a legacy v1 FTS5 DB that creates `files_fts_content`
+        {
+            let legacy = Connection::open(&db).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE VIRTUAL TABLE files_fts USING fts5(path UNINDEXED, content, tokenize='trigram', detail='none');",
+                )
+                .unwrap();
+            let has_legacy: i64 = legacy
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='files_fts_content')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_legacy, 1);
+        }
+
+        // Opening with v2 auto-migrates and eliminates files_fts_content
+        let mut conn = open_and_sync_at(repo.path(), &db).unwrap();
+        let has_content_table: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='files_fts_content')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_content_table, 0, "files_fts_content must not exist");
+
+        let hit_before =
+            locate_with_conn(&conn, repo.path(), "balance docs", "trigram", None, 10).unwrap();
+        assert!(hit_before.contains("src/pipeline.rs"));
+
+        // Verify contentless_delete=1 supports incremental file deletion cleanly
+        fs::remove_file(repo.path().join("src/pipeline.rs")).unwrap();
+        sync_connection(&mut conn, repo.path()).unwrap();
+        let hit_after =
+            locate_with_conn(&conn, repo.path(), "balance docs", "trigram", None, 10).unwrap();
+        assert!(
+            !hit_after.contains("src/pipeline.rs"),
+            "deleted file still appeared: {}",
+            hit_after
+        );
+    }
+
+    #[test]
+    fn test_gitignore_respected_without_git_dir_and_case_insensitive_skips() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        // Intentionally NO `.git` directory
+        fs::write(root.join(".gitignore"), "ignored_out/\n*.secret\n").unwrap();
+        fs::create_dir_all(root.join("ignored_out")).unwrap();
+        fs::create_dir_all(root.join("Build")).unwrap();
+        fs::create_dir_all(root.join("Logs")).unwrap();
+        fs::create_dir_all(root.join("TestResults")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(root.join("ignored_out/skip.rs"), "pub fn ignored_fn() {}\n").unwrap();
+        fs::write(root.join("token.secret"), "TOP_SECRET_VALUE\n").unwrap();
+        fs::write(root.join("Build/gen.cs"), "public class Generated {}\n").unwrap();
+        fs::write(root.join("Logs/app.log"), "INFO starting\n").unwrap();
+        fs::write(root.join("TestResults/run.trx"), "<TestRun />\n").unwrap();
+        fs::write(root.join("src/compiled.luac"), "bytecode_stub\n").unwrap();
+        fs::write(root.join("src/kept.cs"), "public class KeptService {}\n").unwrap();
+
+        let db = dir.path().join("_test_nogit.db");
+        let conn = open_and_sync_at(root, &db).unwrap();
+
+        let files = locate_with_conn(&conn, root, "*", "files", None, 50).unwrap();
+        assert!(files.contains("src/kept.cs"), "files was: {}", files);
+        assert!(!files.contains("ignored_out/skip.rs"));
+        assert!(!files.contains("token.secret"));
+        assert!(!files.contains("Build/gen.cs"));
+        assert!(!files.contains("Logs/app.log"));
+        assert!(!files.contains("TestResults/run.trx"));
+        assert!(!files.contains("compiled.luac"));
+    }
+
+    #[test]
+    fn test_csharp_member_access_and_xaml_binding_symbol_refs() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("ViewModels")).unwrap();
+        fs::create_dir_all(root.join("Views")).unwrap();
+        fs::create_dir_all(root.join("web")).unwrap();
+        fs::create_dir_all(root.join("scripts")).unwrap();
+
+        fs::write(
+            root.join("ViewModels/CameraViewModel.cs"),
+            r#"using System.Collections.Generic;
+namespace Insecam.ViewModels {
+    public class CameraViewModel {
+        private readonly StreamConfig _streamConfig;
+        public bool HasMultipleStreams { get; set; }
+
+        public bool Check(CameraViewModel vm) {
+            var a = vm.HasMultipleStreams;
+            var b = vm?.HasMultipleStreams ?? false;
+            Notify(nameof(HasMultipleStreams));
+            var list = new List<StreamConfig>();
+            return a || b || list.Count > 0;
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("Views/CameraCard.xaml"),
+            r#"<UserControl x:Class="Insecam.Views.CameraCard">
+    <Border x:Name="MultiBadge" Visibility="{Binding HasMultipleStreams, Converter={StaticResource BoolToVis}}" />
+</UserControl>
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("web/CameraCard.tsx"),
+            r#"export function CameraCard(props: { active: boolean }) {
+    return <StatusBadge active={props.active} />;
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("scripts/probe.py"),
+            "def inspect(cam):\n    return cam.stream_url\n",
+        )
+        .unwrap();
+
+        let db = dir.path().join("_test_cs_xaml.db");
+        let conn = open_and_sync_at(root, &db).unwrap();
+
+        let refs = symbol_refs_with_conn(&conn, root, "HasMultipleStreams", 30).unwrap();
+        assert!(refs.contains("## DEFS (1)"), "refs was:\n{}", refs);
+        assert!(
+            refs.contains("ViewModels/CameraViewModel.cs\t8\tast+text"),
+            "missing member_access_expression ast+text:\n{}",
+            refs
+        );
+        assert!(
+            refs.contains("ViewModels/CameraViewModel.cs\t9\tast+text"),
+            "missing member_binding_expression ast+text:\n{}",
+            refs
+        );
+        assert!(
+            refs.contains("ViewModels/CameraViewModel.cs\t10\tast+text"),
+            "missing nameof argument ast+text:\n{}",
+            refs
+        );
+        assert!(
+            refs.contains("Views/CameraCard.xaml\t2\tast+text"),
+            "missing XAML Binding ast+text:\n{}",
+            refs
+        );
+
+        let res_refs = symbol_refs_with_conn(&conn, root, "BoolToVis", 20).unwrap();
+        assert!(
+            res_refs.contains("Views/CameraCard.xaml\t2\tast+text"),
+            "missing XAML StaticResource ast+text:\n{}",
+            res_refs
+        );
+
+        let field_sym = locate_with_conn(&conn, root, "_streamConfig", "symbol", None, 10).unwrap();
+        assert!(field_sym.contains("ViewModels/CameraViewModel.cs"));
+
+        let xaml_sym = locate_with_conn(&conn, root, "MultiBadge", "symbol", None, 10).unwrap();
+        assert!(xaml_sym.contains("Views/CameraCard.xaml"));
+
+        let jsx_refs = symbol_refs_with_conn(&conn, root, "StatusBadge", 10).unwrap();
+        assert!(jsx_refs.contains("web/CameraCard.tsx\t2\tast+text"));
+
+        let py_refs = symbol_refs_with_conn(&conn, root, "stream_url", 10).unwrap();
+        assert!(py_refs.contains("scripts/probe.py\t2\tast+text"));
     }
 
     #[test]
@@ -270,41 +470,46 @@ end
         big.push_str("pub fn target_bottom_fn(x: i32) -> i32 {\n    x + 42\n}\n");
         fs::write(repo.path().join("src/big.rs"), big).unwrap();
 
-        let out = read_slices(
-            Some(repo.path()),
-            &[
-                // Small file (<=120L) with no range -> auto-full
-                SliceTarget {
-                    path: "src/engine.rs".into(),
-                    start_line: None,
-                    end_line: None,
-                    symbol: None,
-                    context_lines: None,
-                },
-                // Large file (>120L) by AST symbol
-                SliceTarget {
-                    path: "src/big.rs".into(),
-                    start_line: None,
-                    end_line: None,
-                    symbol: Some("target_bottom_fn".into()),
-                    context_lines: Some(1),
-                },
-                // Explicit line range
-                SliceTarget {
-                    path: "src/big.rs".into(),
-                    start_line: Some(10),
-                    end_line: Some(12),
-                    symbol: None,
-                    context_lines: None,
-                },
-            ],
-        );
+        let db = repo.path().join("_test_slice.db");
+        let conn = open_and_sync_at(repo.path(), &db).unwrap();
 
-        assert!(out.contains("[full<=120L]"));
-        assert!(out.contains("[symbol=target_bottom_fn]"));
-        assert!(out.contains("x + 42"));
-        assert!(out.contains("10|// padding line 10"));
-        assert!(out.contains("12|// padding line 12"));
+        let targets = [
+            // Small file (<=120L) with no range -> auto-full
+            SliceTarget {
+                path: "src/engine.rs".into(),
+                start_line: None,
+                end_line: None,
+                symbol: None,
+                context_lines: None,
+            },
+            // Large file (>120L) by AST symbol (SQLite fast-path)
+            SliceTarget {
+                path: "src/big.rs".into(),
+                start_line: None,
+                end_line: None,
+                symbol: Some("target_bottom_fn".into()),
+                context_lines: Some(1),
+            },
+            // Explicit line range
+            SliceTarget {
+                path: "src/big.rs".into(),
+                start_line: Some(10),
+                end_line: Some(12),
+                symbol: None,
+                context_lines: None,
+            },
+        ];
+
+        let out_fast = read_slices_with_conn(Some(repo.path()), Some(&conn), &targets);
+        let out_fallback = read_slices(Some(repo.path()), &targets);
+
+        for out in [&out_fast, &out_fallback] {
+            assert!(out.contains("[full<=120L]"));
+            assert!(out.contains("[symbol=target_bottom_fn]"));
+            assert!(out.contains("x + 42"));
+            assert!(out.contains("10|// padding line 10"));
+            assert!(out.contains("12|// padding line 12"));
+        }
     }
 
     #[test]
@@ -329,22 +534,26 @@ end
 
         // 1. Dry-run check
         let dry = ensure_project_optimized(root, false).unwrap();
-        assert!(dry.contains("missing_markers\tCLAUDE.md"));
+        assert!(dry.contains("missing_markers\tCLAUDE.md\twould_prepend_block"));
         assert_eq!(
             fs::read_to_string(root.join("CLAUDE.md")).unwrap(),
             custom_rules
         );
 
-        // 2. Apply once -> injects cleanly preserving custom rules
+        // 2. Apply once -> prepends CLAUDE.md cleanly preserving custom rules
         let applied = ensure_project_optimized(root, true).unwrap();
-        assert!(applied.contains("injected\tCLAUDE.md"));
+        assert!(applied.contains("injected\tCLAUDE.md\tprepended_preserving_existing"));
         assert!(applied.contains("created\t.cursor/rules/token-shield.mdc"));
         assert!(applied.contains("updated\t.mcp.json"));
 
         let claude_after = fs::read_to_string(root.join("CLAUDE.md")).unwrap();
-        assert!(claude_after.starts_with(custom_rules));
-        assert!(claude_after.contains(MARKER_START));
+        assert!(
+            claude_after.starts_with(MARKER_START),
+            "CLAUDE.md should prepend TOKEN_SHIELD block:\n{}",
+            claude_after
+        );
         assert!(claude_after.contains(MARKER_END));
+        assert!(claude_after.ends_with(custom_rules));
         assert_eq!(
             fs::read_to_string(root.join(".cursor/rules/existing.mdc")).unwrap(),
             "existing cursor rule"

@@ -1,14 +1,33 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use rayon::prelude::*;
 use rusqlite::{params, Connection};
 use tree_sitter::{Language, Node, Parser};
 
 const MAX_FILE_BYTES: u64 = 1_048_576; // 1 MiB ceiling for text indexing
+const SCHEMA_VERSION: i64 = 2;
+
+type WalkedFile = (String, PathBuf, i64, i64);
+
+struct LocalCollector<'a> {
+    target: &'a Mutex<Vec<WalkedFile>>,
+    items: Vec<WalkedFile>,
+}
+
+impl Drop for LocalCollector<'_> {
+    fn drop(&mut self) {
+        if !self.items.is_empty() {
+            if let Ok(mut guard) = self.target.lock() {
+                guard.append(&mut self.items);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ExtractedSymbol {
@@ -88,8 +107,9 @@ pub fn detect_lang(path: &Path) -> &'static str {
 }
 
 fn is_skipped_dir_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
     matches!(
-        name,
+        low.as_str(),
         ".git"
             | ".hg"
             | ".svn"
@@ -114,6 +134,8 @@ fn is_skipped_dir_name(name: &str) -> bool {
             | "out"
             | "packages"
             | "coverage"
+            | "logs"
+            | "testresults"
     )
 }
 
@@ -176,6 +198,14 @@ fn is_skipped_ext(path: &Path) -> bool {
             | "blend"
             | "lock"
             | "min"
+            | "log"
+            | "trx"
+            | "luac"
+            | "tsbuildinfo"
+            | "map"
+            | "csv"
+            | "bak"
+            | "tmp"
     )
 }
 
@@ -254,7 +284,52 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         PRAGMA synchronous = NORMAL;
         PRAGMA temp_store = MEMORY;
         PRAGMA foreign_keys = ON;
+        PRAGMA mmap_size = 268435456;
+        PRAGMA cache_size = -64000;
+        ",
+    )
+    .map_err(|e| format!("sqlite pragma init: {}", e))?;
 
+    let user_ver: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    let has_legacy_fts_content: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='files_fts_content')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+
+    if user_ver == SCHEMA_VERSION && !has_legacy_fts_content {
+        return Ok(());
+    }
+
+    let has_files_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='files')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+
+    if has_legacy_fts_content || (has_files_table && user_ver < SCHEMA_VERSION) {
+        conn.execute_batch(
+            "
+            DROP TABLE IF EXISTS files_fts;
+            DROP TABLE IF EXISTS refs;
+            DROP TABLE IF EXISTS symbols;
+            DROP TABLE IF EXISTS files;
+            VACUUM;
+            ",
+        )
+        .map_err(|e| format!("sqlite schema migrate: {}", e))?;
+    }
+
+    conn.execute_batch(
+        "
         CREATE TABLE IF NOT EXISTS files (
             id INTEGER PRIMARY KEY,
             path TEXT UNIQUE NOT NULL,
@@ -290,17 +365,20 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_refs_name ON refs(symbol_name COLLATE NOCASE);
 
         CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
-            path UNINDEXED,
             content,
+            content='',
+            contentless_delete=1,
             tokenize='trigram',
             detail='none'
         );
+
+        PRAGMA user_version = 2;
         ",
     )
     .map_err(|e| format!("sqlite schema init: {}", e))
 }
 
-fn sync_connection(conn: &mut Connection, root: &Path) -> Result<(), String> {
+pub fn sync_connection(conn: &mut Connection, root: &Path) -> Result<(), String> {
     // 1. Load existing file state (path -> (id, mtime_ns, size))
     let mut existing: HashMap<String, (i64, i64, i64)> = HashMap::new();
     {
@@ -322,18 +400,17 @@ fn sync_connection(conn: &mut Connection, root: &Path) -> Result<(), String> {
         }
     }
 
-    // 2. Walk repository respecting .gitignore and skipping binary/build dirs
-    let mut disk_files: Vec<(String, PathBuf, i64, i64)> = Vec::new();
-    let mut seen_paths: HashSet<String> = HashSet::new();
-
+    // 2. Parallel walk respecting .gitignore even without .git and skipping binary/build dirs
+    let collected: Mutex<Vec<WalkedFile>> = Mutex::new(Vec::new());
     let walker = WalkBuilder::new(root)
         .standard_filters(true)
+        .require_git(false)
         .hidden(false)
         .filter_entry(|entry| {
             if entry.depth() == 0 {
                 return true;
             }
-            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 if let Some(name) = entry.file_name().to_str() {
                     if is_skipped_dir_name(name) {
                         return false;
@@ -342,39 +419,59 @@ fn sync_connection(conn: &mut Connection, root: &Path) -> Result<(), String> {
             }
             true
         })
-        .build();
+        .build_parallel();
 
-    for entry in walker.flatten() {
-        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-            continue;
-        }
-        let path = entry.path();
-        if is_skipped_ext(path) {
-            continue;
-        }
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
+    walker.run(|| {
+        let mut local = LocalCollector {
+            target: &collected,
+            items: Vec::new(),
         };
-        let size = meta.len();
-        if size > MAX_FILE_BYTES {
+        Box::new(move |res| {
+            let Ok(entry) = res else {
+                return WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                return WalkState::Continue;
+            }
+            let path = entry.path();
+            if is_skipped_ext(path) {
+                return WalkState::Continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                return WalkState::Continue;
+            };
+            let size = meta.len();
+            if size > MAX_FILE_BYTES {
+                return WalkState::Continue;
+            }
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0);
+            let rel = normalize_rel_path(root, path);
+            local
+                .items
+                .push((rel, path.to_path_buf(), mtime_ns, size as i64));
+            WalkState::Continue
+        })
+    });
+
+    let walked = collected.into_inner().unwrap_or_default();
+    let mut disk_files: Vec<WalkedFile> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::with_capacity(walked.len());
+
+    for (rel, full_path, mtime_ns, size) in walked {
+        if !seen_paths.insert(rel.clone()) {
             continue;
         }
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        let rel = normalize_rel_path(root, path);
-        seen_paths.insert(rel.clone());
-
         let unchanged = existing
             .get(&rel)
-            .map(|&(_, em, es)| em == mtime_ns && es == size as i64)
+            .map(|&(_, em, es)| em == mtime_ns && es == size)
             .unwrap_or(false);
         if !unchanged {
-            disk_files.push((rel, path.to_path_buf(), mtime_ns, size as i64));
+            disk_files.push((rel, full_path, mtime_ns, size));
         }
     }
 
@@ -454,7 +551,7 @@ fn sync_connection(conn: &mut Connection, root: &Path) -> Result<(), String> {
             )
             .map_err(|e| format!("prep ins_ref: {}", e))?;
         let mut ins_fts = tx
-            .prepare("INSERT INTO files_fts(rowid, path, content) VALUES (?1, ?2, ?3)")
+            .prepare("INSERT INTO files_fts(rowid, content) VALUES (?1, ?2)")
             .map_err(|e| format!("prep ins_fts: {}", e))?;
 
         for pf in parsed {
@@ -475,7 +572,7 @@ fn sync_connection(conn: &mut Connection, root: &Path) -> Result<(), String> {
             let file_id = tx.last_insert_rowid();
 
             ins_fts
-                .execute(params![file_id, pf.rel_path, pf.content])
+                .execute(params![file_id, pf.content])
                 .map_err(|e| format!("insert fts {}: {}", pf.rel_path, e))?;
 
             for s in pf.symbols {
@@ -631,11 +728,12 @@ fn push_ref(
     if is_noise_ident(clean) {
         return;
     }
-    // Extract leaf identifier from scoped names like `foo::bar` or `obj.method`
-    let leaf = clean
+    // Extract leaf identifier from scoped/generic names like `foo::bar`, `obj.method`, `Get<T>`
+    let leaf_raw = clean
         .rsplit(['.', ':', '?'])
         .find(|s| !s.is_empty())
         .unwrap_or(clean);
+    let leaf = leaf_raw.split('<').next().unwrap_or(leaf_raw).trim();
     if is_noise_ident(leaf) {
         return;
     }
@@ -761,6 +859,11 @@ fn walk_ts_node(
                     push_ref(node_text(func, src), start_line, "call", refs, seen_refs);
                 }
             }
+            "attribute" => {
+                if let Some(attr) = node.child_by_field_name("attribute") {
+                    push_ref(node_text(attr, src), start_line, "member", refs, seen_refs);
+                }
+            }
             "import_statement" | "import_from_statement" => {
                 collect_identifiers_in_subtree(node, src, start_line, "import", refs, seen_refs);
             }
@@ -855,6 +958,19 @@ fn walk_ts_node(
                     push_ref(node_text(c, src), start_line, "call", refs, seen_refs);
                 }
             }
+            "member_expression" => {
+                if let Some(prop) = node.child_by_field_name("property") {
+                    push_ref(node_text(prop, src), start_line, "member", refs, seen_refs);
+                }
+            }
+            "jsx_opening_element" | "jsx_self_closing_element" => {
+                if let Some(n) = node.child_by_field_name("name") {
+                    let jsx_name = node_text(n, src);
+                    if jsx_name.chars().any(|c| c.is_ascii_uppercase()) || jsx_name.contains('.') {
+                        push_ref(jsx_name, start_line, "jsx", refs, seen_refs);
+                    }
+                }
+            }
             "type_identifier" => {
                 push_ref(node_text(node, src), start_line, "type", refs, seen_refs);
             }
@@ -897,10 +1013,64 @@ fn walk_ts_node(
                     });
                 }
             }
+            "field_declaration" => {
+                let mut c = node.walk();
+                for child in node.children(&mut c) {
+                    if child.kind() != "variable_declaration" {
+                        continue;
+                    }
+                    if let Some(ty) = child.child_by_field_name("type") {
+                        if ty.kind() == "identifier" {
+                            push_ref(node_text(ty, src), start_line, "type", refs, seen_refs);
+                        }
+                    }
+                    let mut vc = child.walk();
+                    for vchild in child.children(&mut vc) {
+                        if vchild.kind() != "variable_declarator" {
+                            continue;
+                        }
+                        let mut nc = vchild.walk();
+                        let name_node = vchild.child_by_field_name("name").or_else(|| {
+                            vchild
+                                .named_children(&mut nc)
+                                .find(|n| n.kind() == "identifier")
+                        });
+                        if let Some(n) = name_node {
+                            let name = node_text(n, src).to_string();
+                            if !name.is_empty() {
+                                syms.push(ExtractedSymbol {
+                                    name,
+                                    kind: "field".into(),
+                                    signature: compact_signature(lines, start_line - 1),
+                                    start_line,
+                                    end_line,
+                                    parent: parent.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             "invocation_expression" => {
                 if let Some(func) = node.child_by_field_name("function") {
                     push_ref(node_text(func, src), start_line, "call", refs, seen_refs);
                 }
+            }
+            "member_access_expression" | "member_binding_expression" => {
+                if let Some(n) = node.child_by_field_name("name") {
+                    push_ref(node_text(n, src), start_line, "member", refs, seen_refs);
+                }
+            }
+            "argument" => {
+                let mut c = node.walk();
+                for child in node.named_children(&mut c) {
+                    if child.kind() == "identifier" {
+                        push_ref(node_text(child, src), start_line, "arg", refs, seen_refs);
+                    }
+                }
+            }
+            "generic_name" => {
+                collect_identifiers_in_subtree(node, src, start_line, "type", refs, seen_refs);
             }
             "object_creation_expression" => {
                 if let Some(ty) = node.child_by_field_name("type") {
@@ -946,6 +1116,11 @@ fn extract_fallback_structure(
     lang: &str,
     lines: &[&str],
 ) -> (Vec<ExtractedSymbol>, Vec<ExtractedRef>) {
+    // Skip non-code data/doc formats to avoid thousands of bogus call-token refs
+    if matches!(lang, "text" | "json" | "markdown" | "config") {
+        return (Vec::new(), Vec::new());
+    }
+
     let mut syms: Vec<ExtractedSymbol> = Vec::new();
     let mut refs: Vec<ExtractedRef> = Vec::new();
     let mut seen_refs: HashSet<(String, usize)> = HashSet::new();
@@ -963,6 +1138,17 @@ fn extract_fallback_structure(
         }
 
         match lang {
+            "xaml" => {
+                extract_xaml_line(
+                    trimmed,
+                    line_no,
+                    lines,
+                    idx,
+                    &mut syms,
+                    &mut refs,
+                    &mut seen_refs,
+                );
+            }
             "luau" => {
                 let rest = trimmed
                     .strip_prefix("local function ")
@@ -1065,6 +1251,126 @@ fn extract_fallback_structure(
     }
 
     (syms, refs)
+}
+
+fn find_xml_attr<'a>(line: &'a str, attr: &str) -> Option<&'a str> {
+    let mut search_from = 0;
+    while let Some(rel_pos) = line[search_from..].find(attr) {
+        let abs = search_from + rel_pos;
+        let boundary_ok = abs == 0
+            || matches!(
+                line.as_bytes()[abs - 1],
+                b' ' | b'\t' | b'<' | b'\r' | b'\n'
+            );
+        let after_name = abs + attr.len();
+        if boundary_ok {
+            let rest = line[after_name..].trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let val_start = after_eq.trim_start();
+                if let Some(&quote) = val_start.as_bytes().first() {
+                    if quote == b'"' || quote == b'\'' {
+                        let inner = &val_start[1..];
+                        if let Some(end_q) = inner.find(quote as char) {
+                            return Some(&inner[..end_q]);
+                        }
+                    }
+                }
+            }
+        }
+        search_from = after_name;
+    }
+    None
+}
+
+fn extract_xaml_line(
+    line: &str,
+    line_no: usize,
+    lines: &[&str],
+    idx: usize,
+    syms: &mut Vec<ExtractedSymbol>,
+    refs: &mut Vec<ExtractedRef>,
+    seen_refs: &mut HashSet<(String, usize)>,
+) {
+    if let Some(val) = find_xml_attr(line, "x:Class") {
+        let leaf = val.rsplit('.').next().unwrap_or(val).trim();
+        if is_valid_ident(leaf) {
+            syms.push(ExtractedSymbol {
+                name: leaf.to_string(),
+                kind: "class".into(),
+                signature: compact_signature(lines, idx),
+                start_line: line_no,
+                end_line: line_no,
+                parent: String::new(),
+            });
+        }
+    }
+
+    if let Some(val) = find_xml_attr(line, "x:Name") {
+        let clean = val.trim();
+        if is_valid_ident(clean) {
+            syms.push(ExtractedSymbol {
+                name: clean.to_string(),
+                kind: "name".into(),
+                signature: compact_signature(lines, idx),
+                start_line: line_no,
+                end_line: line_no,
+                parent: String::new(),
+            });
+        }
+    }
+
+    for marker in ["Binding ", "x:Bind "] {
+        let mut search_from = 0;
+        while let Some(rel_pos) = line[search_from..].find(marker) {
+            let abs = search_from + rel_pos;
+            let preceded_ok =
+                abs == 0 || matches!(line.as_bytes()[abs - 1], b'{' | b' ' | b'\t' | b',' | b'=');
+            let after = abs + marker.len();
+            if preceded_ok && after < line.len() {
+                let expr = line[after..]
+                    .split([',', '}', '"', '\''])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let path_expr = expr
+                    .strip_prefix("Path=")
+                    .or_else(|| expr.strip_prefix("path="))
+                    .unwrap_or(expr)
+                    .trim();
+                if !path_expr.is_empty() && !path_expr.contains('=') {
+                    for seg in path_expr.split('.') {
+                        let clean = seg.split(['[', '(', ' ']).next().unwrap_or("").trim();
+                        if is_valid_ident(clean) {
+                            push_ref(clean, line_no, "xaml_bind", refs, seen_refs);
+                        }
+                    }
+                }
+            }
+            search_from = after;
+        }
+    }
+
+    for marker in ["StaticResource ", "DynamicResource "] {
+        let mut search_from = 0;
+        while let Some(rel_pos) = line[search_from..].find(marker) {
+            let abs = search_from + rel_pos;
+            let preceded_ok =
+                abs == 0 || matches!(line.as_bytes()[abs - 1], b'{' | b' ' | b'\t' | b',' | b'=');
+            let after = abs + marker.len();
+            if preceded_ok && after < line.len() {
+                let raw = line[after..]
+                    .split([',', '}', '"', '\'', ' ', '\t'])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let key = raw.strip_prefix("ResourceKey=").unwrap_or(raw).trim();
+                if is_valid_ident(key) {
+                    push_ref(key, line_no, "xaml_res", refs, seen_refs);
+                }
+            }
+            search_from = after;
+        }
+    }
 }
 
 fn is_valid_ident(s: &str) -> bool {

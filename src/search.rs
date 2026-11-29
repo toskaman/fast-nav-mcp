@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
 
 use grep_regex::RegexMatcherBuilder;
@@ -16,7 +17,7 @@ struct Hit {
     snippet: String,
 }
 
-/// Fast glob matcher supporting `*`, `?`, and `**` (case-insensitive on Windows).
+/// Fast 1D-DP glob matcher supporting `*`, `?`, and `**` (case-insensitive on Windows).
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let p_norm = pattern.replace('\\', "/");
     let t_norm = text.replace('\\', "/");
@@ -28,32 +29,34 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = p_str.chars().collect();
     let t: Vec<char> = t_str.chars().collect();
     let (m, n) = (p.len(), t.len());
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[0][0] = true;
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+
     for i in 1..=m {
-        if p[i - 1] == '*' {
-            dp[i][0] = dp[i - 1][0];
-        }
-    }
-    for i in 1..=m {
-        let is_double_star =
-            p[i - 1] == '*' && ((i >= 2 && p[i - 2] == '*') || (i < m && p[i] == '*'));
+        let pc = p[i - 1];
+        let is_double_star = pc == '*' && ((i >= 2 && p[i - 2] == '*') || (i < m && p[i] == '*'));
+        let mut prev_diag = dp[0];
+        dp[0] = pc == '*' && dp[0];
+
         for j in 1..=n {
-            if p[i - 1] == '*' {
+            let saved = dp[j];
+            let tc = t[j - 1];
+            if pc == '*' {
                 if is_double_star {
-                    dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+                    dp[j] = saved || dp[j - 1];
                 } else {
                     // Single `*` matches anything except `/`
-                    dp[i][j] = dp[i - 1][j] || (t[j - 1] != '/' && dp[i][j - 1]);
+                    dp[j] = saved || (tc != '/' && dp[j - 1]);
                 }
-            } else if p[i - 1] == '?' {
-                dp[i][j] = t[j - 1] != '/' && dp[i - 1][j - 1];
+            } else if pc == '?' {
+                dp[j] = tc != '/' && prev_diag;
             } else {
-                dp[i][j] = p[i - 1] == t[j - 1] && dp[i - 1][j - 1];
+                dp[j] = pc == tc && prev_diag;
             }
+            prev_diag = saved;
         }
     }
-    dp[m][n]
+    dp[n]
 }
 
 fn matches_glob(glob: Option<&str>, path: &str) -> bool {
@@ -123,6 +126,36 @@ fn looks_like_regex(q: &str) -> bool {
         || q.ends_with('$')
 }
 
+fn contains_ci(line: &str, q_low: &str, q_is_ascii: bool) -> bool {
+    if q_is_ascii && line.is_ascii() {
+        let needle = q_low.as_bytes();
+        let hay = line.as_bytes();
+        if needle.is_empty() {
+            return true;
+        }
+        hay.windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    } else {
+        line.to_lowercase().contains(q_low)
+    }
+}
+
+/// Computes an exact exclusive upper bound for SQLite `COLLATE NOCASE` prefix range scans.
+fn nocase_prefix_upper(query: &str) -> Option<String> {
+    if query.is_empty() || !query.is_ascii() {
+        return None;
+    }
+    let mut bytes = query.to_ascii_lowercase().into_bytes();
+    let last = *bytes.last()?;
+    if matches!(last, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-') {
+        *bytes.last_mut()? = last + 1;
+        String::from_utf8(bytes).ok()
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
 pub fn locate(
     root: &Path,
     query: &str,
@@ -224,29 +257,92 @@ fn search_symbols(
     glob: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Hit>, String> {
+    let fetch_lim = (limit * 4).max(40) as i64;
+    let mut out: Vec<Hit> = Vec::new();
+    let mut seen: HashSet<(String, usize)> = HashSet::new();
+
+    let mut collect_row = |h: Hit| -> bool {
+        if out.len() < limit && matches_glob(glob, &h.path) && seen.insert((h.path.clone(), h.line))
+        {
+            out.push(h);
+        }
+        out.len() >= limit
+    };
+
+    // Fast-path 1: exact index seek on idx_symbols_name (COLLATE NOCASE)
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.path, s.start_line, s.kind, s.signature
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.name = ?1 COLLATE NOCASE
+                 ORDER BY f.path, s.start_line
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("symbol exact query: {}", e))?;
+        let rows = stmt
+            .query_map(params![query, fetch_lim], |r| {
+                Ok(Hit {
+                    path: r.get(0)?,
+                    line: r.get::<_, i64>(1)? as usize,
+                    kind: format!("sym:{}", r.get::<_, String>(2)?),
+                    snippet: compact_snippet(&r.get::<_, String>(3)?),
+                })
+            })
+            .map_err(|e| format!("symbol exact rows: {}", e))?;
+        for r in rows.flatten() {
+            if collect_row(r) {
+                return Ok(out);
+            }
+        }
+    }
+
+    // Fast-path 2: prefix B-tree range scan on idx_symbols_name (COLLATE NOCASE)
+    if let Some(upper) = nocase_prefix_upper(query) {
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.path, s.start_line, s.kind, s.signature
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.name >= ?1 COLLATE NOCASE
+                   AND s.name < ?2 COLLATE NOCASE
+                   AND s.name != ?1 COLLATE NOCASE
+                 ORDER BY length(s.name), f.path, s.start_line
+                 LIMIT ?3",
+            )
+            .map_err(|e| format!("symbol prefix query: {}", e))?;
+        let rows = stmt
+            .query_map(params![query, upper, fetch_lim], |r| {
+                Ok(Hit {
+                    path: r.get(0)?,
+                    line: r.get::<_, i64>(1)? as usize,
+                    kind: format!("sym:{}", r.get::<_, String>(2)?),
+                    snippet: compact_snippet(&r.get::<_, String>(3)?),
+                })
+            })
+            .map_err(|e| format!("symbol prefix rows: {}", e))?;
+        for r in rows.flatten() {
+            if collect_row(r) {
+                return Ok(out);
+            }
+        }
+    }
+
+    // Fallback: substring LIKE '%...%' only if index fast-paths didn't fill limit
     let like_contains = format!("%{}%", query);
-    let like_prefix = format!("{}%", query);
     let mut stmt = conn
         .prepare(
             "SELECT f.path, s.start_line, s.kind, s.signature
              FROM symbols s
              JOIN files f ON f.id = s.file_id
              WHERE s.name LIKE ?1 COLLATE NOCASE
-             ORDER BY
-               CASE
-                 WHEN lower(s.name) = lower(?2) THEN 0
-                 WHEN s.name LIKE ?3 COLLATE NOCASE THEN 1
-                 ELSE 2
-               END,
-               length(s.name),
-               f.path
-             LIMIT ?4",
+             ORDER BY length(s.name), f.path, s.start_line
+             LIMIT ?2",
         )
-        .map_err(|e| format!("symbol query: {}", e))?;
-
-    let fetch_lim = (limit * 4).max(40) as i64;
+        .map_err(|e| format!("symbol contains query: {}", e))?;
     let rows = stmt
-        .query_map(params![like_contains, query, like_prefix, fetch_lim], |r| {
+        .query_map(params![like_contains, fetch_lim], |r| {
             Ok(Hit {
                 path: r.get(0)?,
                 line: r.get::<_, i64>(1)? as usize,
@@ -254,15 +350,11 @@ fn search_symbols(
                 snippet: compact_snippet(&r.get::<_, String>(3)?),
             })
         })
-        .map_err(|e| format!("symbol rows: {}", e))?;
+        .map_err(|e| format!("symbol contains rows: {}", e))?;
 
-    let mut out = Vec::new();
     for r in rows.flatten() {
-        if matches_glob(glob, &r.path) {
-            out.push(r);
-            if out.len() >= limit {
-                break;
-            }
+        if collect_row(r) {
+            break;
         }
     }
     Ok(out)
@@ -294,7 +386,7 @@ fn search_files(
             continue;
         }
         let p_low = path.to_ascii_lowercase();
-        if p_low.contains(&q_low) || glob_match(&q_low, &p_low) {
+        if q_low == "." || p_low.contains(&q_low) || matches_glob(Some(&q_low), &p_low) {
             out.push(Hit {
                 path,
                 line: 1,
@@ -322,9 +414,13 @@ fn search_trigram_or_grep(
         return search_regex_parallel(conn, root, &escaped, glob, limit);
     };
 
-    let mut stmt = match conn
-        .prepare("SELECT path, content FROM files_fts WHERE files_fts MATCH ?1 LIMIT 200")
-    {
+    let mut stmt = match conn.prepare(
+        "SELECT f.path
+         FROM files_fts
+         JOIN files f ON f.id = files_fts.rowid
+         WHERE files_fts MATCH ?1
+         LIMIT 250",
+    ) {
         Ok(s) => s,
         Err(_) => {
             let escaped = regex_escape(query);
@@ -332,37 +428,51 @@ fn search_trigram_or_grep(
         }
     };
 
-    let candidates: Vec<(String, String)> = match stmt.query_map(params![fts_expr], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    }) {
-        Ok(rows) => rows.flatten().collect(),
-        Err(_) => {
-            let escaped = regex_escape(query);
-            return search_regex_parallel(conn, root, &escaped, glob, limit);
-        }
-    };
+    let candidate_paths: Vec<String> =
+        match stmt.query_map(params![fts_expr], |r| r.get::<_, String>(0)) {
+            Ok(rows) => rows.flatten().filter(|p| matches_glob(glob, p)).collect(),
+            Err(_) => {
+                let escaped = regex_escape(query);
+                return search_regex_parallel(conn, root, &escaped, glob, limit);
+            }
+        };
+
+    if candidate_paths.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let q_low = query.to_lowercase();
-    let mut out = Vec::new();
-    for (path, content) in candidates {
-        if !matches_glob(glob, &path) {
-            continue;
-        }
-        for (idx, line) in content.lines().enumerate() {
-            if line.to_lowercase().contains(&q_low) {
-                out.push(Hit {
-                    path: path.clone(),
-                    line: idx + 1,
-                    kind: "text".into(),
-                    snippet: compact_snippet(line),
-                });
-                if out.len() >= limit {
-                    return Ok(out);
+    let q_is_ascii = q_low.is_ascii();
+    let per_file_cap = limit;
+
+    let mut hits: Vec<Hit> = candidate_paths
+        .par_iter()
+        .flat_map_iter(|rel_path| {
+            let full = root.join(rel_path);
+            let Ok(content) = fs::read_to_string(&full) else {
+                return Vec::new();
+            };
+            let mut local = Vec::new();
+            for (idx, line) in content.lines().enumerate() {
+                if contains_ci(line, &q_low, q_is_ascii) {
+                    local.push(Hit {
+                        path: rel_path.clone(),
+                        line: idx + 1,
+                        kind: "text".into(),
+                        snippet: compact_snippet(line),
+                    });
+                    if local.len() >= per_file_cap {
+                        break;
+                    }
                 }
             }
-        }
-    }
-    Ok(out)
+            local
+        })
+        .collect();
+
+    hits.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+    hits.truncate(limit);
+    Ok(hits)
 }
 
 struct LineCollector {
@@ -488,6 +598,7 @@ fn contains_word_ci(haystack: &str, needle_lower: &str) -> bool {
 
 /// Returns AST definitions + AST graph refs + FTS5 trigram lexical cross-check
 /// (catches comments, string literals, XAML bindings, and dynamic configs).
+#[allow(dead_code)]
 pub fn symbol_refs(root: &Path, symbol: &str, limit: usize) -> Result<String, String> {
     let conn = open_and_sync(root)?;
     symbol_refs_with_conn(&conn, root, symbol, limit)
@@ -506,7 +617,7 @@ pub fn symbol_refs_with_conn(
     let limit = limit.clamp(1, 200);
     let canon = clean_canonical(root);
 
-    // 1. Definitions from symbols table
+    // 1. Definitions from symbols table (uses idx_symbols_name COLLATE NOCASE)
     let mut defs: Vec<(String, usize, String, String)> = Vec::new();
     let mut def_keys: HashSet<(String, usize)> = HashSet::new();
     {
@@ -515,7 +626,7 @@ pub fn symbol_refs_with_conn(
                 "SELECT f.path, s.start_line, s.kind, s.signature
                  FROM symbols s
                  JOIN files f ON f.id = s.file_id
-                 WHERE lower(s.name) = lower(?1)
+                 WHERE s.name = ?1 COLLATE NOCASE
                  ORDER BY f.path, s.start_line
                  LIMIT ?2",
             )
@@ -536,7 +647,7 @@ pub fn symbol_refs_with_conn(
         }
     }
 
-    // 2. AST graph references from refs table
+    // 2. AST graph references from refs table (uses idx_refs_name COLLATE NOCASE)
     let mut ast_keys: HashSet<(String, usize)> = HashSet::new();
     let mut ast_refs: Vec<(String, usize, String)> = Vec::new();
     {
@@ -545,7 +656,7 @@ pub fn symbol_refs_with_conn(
                 "SELECT f.path, r.line, r.kind
                  FROM refs r
                  JOIN files f ON f.id = r.file_id
-                 WHERE lower(r.symbol_name) = lower(?1)
+                 WHERE r.symbol_name = ?1 COLLATE NOCASE
                  ORDER BY f.path, r.line
                  LIMIT ?2",
             )
